@@ -64,7 +64,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.titleText.text = getString(R.string.app_name)
         box64Runner = Box64Runner(this)
-        log("${getString(R.string.app_name)} v${versionName()} - Mərhələ 3A")
+        log("${getString(R.string.app_name)} v${versionName()} - Mərhələ 3B-2A")
 
         startNativeLogPipe()
         restoreGraphicsMode()
@@ -78,6 +78,13 @@ class MainActivity : AppCompatActivity() {
         binding.pickFolderButton.setOnClickListener { treePicker.launch(null) }
         binding.grantAccessButton.setOnClickListener { requestAllFilesAccess() }
         binding.rescanButton.setOnClickListener { scanGame() }
+        binding.openGameScreenButton.setOnClickListener {
+            val intent = Intent(this, GameActivity::class.java).apply {
+                putExtra(GameActivity.EXTRA_GRAPHICS_MODE, selectedModeLabel())
+                putExtra(GameActivity.EXTRA_GAME_DIR, prefs.posixPath)
+            }
+            startActivity(intent)
+        }
         binding.box64TestButton.setOnClickListener { runBox64VersionTest() }
         binding.launchGameButton.setOnClickListener { runGame3ATest() }
         binding.stopProcessButton.setOnClickListener { box64Runner.stop { msg -> runOnUiThread { log(msg) } } }

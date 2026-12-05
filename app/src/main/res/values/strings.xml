@@ -14,4 +14,5 @@
     <string name="box64_test">Box64 Test (--version)</string>
     <string name="launch_game_test">Oyunu işə sal (3A Test)</string>
     <string name="stop_process">Dayandır</string>
+    <string name="open_game_screen">Oyunu başlat (Tam Ekran GPU)</string>
 </resources>
