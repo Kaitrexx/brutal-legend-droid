@@ -5,6 +5,7 @@
 #include <GLES3/gl3.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -55,6 +56,7 @@ struct GpuState {
     int width = 0;
     int height = 0;
     int ipcSockFd = -1;
+    std::atomic<int> ipcClientFd{-1};
     std::string ipcSockPath;
     uint64_t frameCount = 0;
     bool ready = false;
@@ -96,11 +98,12 @@ void initQuadResourcesLocked() {
     glDeleteShader(vs);
     glDeleteShader(fs);
 
+    // glReadPixels returns bottom-to-top rows -> row 0 (v=0) is screen bottom (y=-1)
     const float verts[] = {
-        -1.f, -1.f, 0.f, 1.f,
-         1.f, -1.f, 1.f, 1.f,
-        -1.f,  1.f, 0.f, 0.f,
-         1.f,  1.f, 1.f, 0.f,
+        -1.f, -1.f, 0.f, 0.f,
+         1.f, -1.f, 1.f, 0.f,
+        -1.f,  1.f, 0.f, 1.f,
+         1.f,  1.f, 1.f, 1.f,
     };
     glGenVertexArrays(1, &g_gpu.vao);
     glBindVertexArray(g_gpu.vao);
@@ -126,6 +129,12 @@ bool readExact(int fd, void* dst, size_t len) {
     auto* p = static_cast<uint8_t*>(dst);
     size_t got = 0;
     while (got < len && g_gpu.ipcRunning.load()) {
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, 200);
+        if (pr == 0) continue;
+        if (pr < 0) return false;
         ssize_t n = recv(fd, p + got, len - got, 0);
         if (n <= 0) return false;
         got += static_cast<size_t>(n);
@@ -143,6 +152,7 @@ void ipcServerLoop(int listenFd) {
         if (pr <= 0) continue;
         int client = accept(listenFd, nullptr, nullptr);
         if (client < 0) continue;
+        g_gpu.ipcClientFd.store(client);
         GLOGI("IPC müştəri qoşuldu");
 
         while (g_gpu.ipcRunning.load()) {
@@ -163,6 +173,7 @@ void ipcServerLoop(int listenFd) {
                 g_gpu.frameDirty = true;
             }
         }
+        g_gpu.ipcClientFd.store(-1);
         close(client);
     }
     GLOGI("IPC frame receiver dayandı");
@@ -170,6 +181,10 @@ void ipcServerLoop(int listenFd) {
 
 void stopIpcLocked() {
     g_gpu.ipcRunning.store(false);
+    int cfd = g_gpu.ipcClientFd.exchange(-1);
+    if (cfd >= 0) {
+        shutdown(cfd, SHUT_RDWR);
+    }
     if (g_gpu.ipcSockFd >= 0) {
         shutdown(g_gpu.ipcSockFd, SHUT_RDWR);
         close(g_gpu.ipcSockFd);

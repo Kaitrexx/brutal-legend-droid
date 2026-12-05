@@ -241,7 +241,9 @@ static void bld_egl_init_and_bind(unsigned int mode) {
                 maj, min, bld_w, bld_h, ver ? ver : "?", ren ? ren : "?");
         fflush(stderr);
 
+        setvbuf(stdout, NULL, _IONBF, 0);
         setenv("LIBGL_GLES", "libGLESv2.so.2", 0);
+        setenv("LIBGL_LOGSHADERERROR", "1", 0);
         setenv("LIBGL_EGL", "libEGL.so.1", 0);
         initialize_gl4es();
         bld_egl_ready = 1;
