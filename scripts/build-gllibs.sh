@@ -13,13 +13,15 @@ if [ ! -d "$WORK_DIR/gl4es/.git" ]; then
   git clone --depth 1 https://github.com/ptitSeb/gl4es.git "$WORK_DIR/gl4es"
 fi
 
-# Patch gl4es/src/gl/hint.c + gl4es_glGetString/gl4es_glGetStringi with:
-# - ARM64 native Mesa EGL Pbuffer + BLD_GPU_SOCK frame sender
-# - Low-32-bit string pool so Box32 never aborts on >4GB string pointers from glGetString*
-python3 - "$WORK_DIR/gl4es/src/gl" << 'PYEOF'
+# Patch gl4es/src/gl + gl4es/src/glx with:
+# - ARM64 native Mesa EGL Pbuffer + BLD_GPU_SOCK frame sender (glFinish + glReadPixels BEFORE eglSwapBuffers!)
+# - Low-32-bit string pool for glGetString*, glXGetClientString, glXQueryServerString, glXQueryExtensionsString
+python3 - "$WORK_DIR/gl4es/src" << 'PYEOF'
 import glob, os, re, sys
 
-gl_dir = sys.argv[1]
+src_root = sys.argv[1]
+gl_dir = os.path.join(src_root, "gl")
+glx_dir = os.path.join(src_root, "glx")
 hint_path = os.path.join(gl_dir, "hint.c")
 with open(hint_path, "r", encoding="utf-8") as f:
     src = f.read()
@@ -41,6 +43,7 @@ if "BLD_HINT_INIT_CONTEXT" not in src:
 
 extern void initialize_gl4es(void);
 extern void APIENTRY_GL4ES gl4es_glFlush(void);
+extern void APIENTRY_GL4ES gl4es_glFinish(void);
 
 typedef void* (*pfn_eglGetDisplay)(void*);
 typedef unsigned int (*pfn_eglInitialize)(void*, int*, int*);
@@ -53,6 +56,7 @@ typedef unsigned int (*pfn_eglMakeCurrent)(void*, void*, void*, void*);
 typedef unsigned int (*pfn_eglSwapBuffers)(void*, void*);
 typedef int (*pfn_eglGetError)(void);
 typedef void (*pfn_glReadPixels)(int, int, int, int, unsigned int, unsigned int, void*);
+typedef void (*pfn_glFinish)(void);
 typedef void (*pfn_glFlush)(void);
 typedef const unsigned char* (*pfn_glGetString)(unsigned int);
 
@@ -69,6 +73,7 @@ static pfn_eglDestroySurface bld_eglDestroySurface = NULL;
 static pfn_eglMakeCurrent bld_eglMakeCurrent = NULL;
 static pfn_eglSwapBuffers bld_eglSwapBuffers = NULL;
 static pfn_glReadPixels bld_glReadPixels = NULL;
+static pfn_glFinish bld_glFinish = NULL;
 static pfn_glFlush bld_glFlush = NULL;
 static int bld_sock_fd = -1;
 static uint8_t* bld_frame_buf = NULL;
@@ -115,7 +120,6 @@ const unsigned char* bld_to_32bit_str(const unsigned char* s) {
     if (!pool) return s;
     size_t len = strlen(cs) + 1;
     if (bld_str_used + len > BLD_STR_POOL_SIZE) {
-        /* Fallback: reuse start of pool if exhausted */
         bld_str_used = 0;
         bld_str_cache_count = 0;
     }
@@ -167,6 +171,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         bld_eglMakeCurrent = (pfn_eglMakeCurrent)dlsym(h_egl, "eglMakeCurrent");
         bld_eglSwapBuffers = (pfn_eglSwapBuffers)dlsym(h_egl, "eglSwapBuffers");
         bld_glReadPixels = (pfn_glReadPixels)dlsym(h_gles, "glReadPixels");
+        bld_glFinish = (pfn_glFinish)dlsym(h_gles, "glFinish");
         bld_glFlush = (pfn_glFlush)dlsym(h_gles, "glFlush");
         pfn_glGetString f_getStr = (pfn_glGetString)dlsym(h_gles, "glGetString");
 
@@ -273,10 +278,26 @@ void bld_egl_ensure_init(void) {
 
 static void bld_egl_swap_and_send(void) {
     if (!bld_egl_ready || !bld_glReadPixels) return;
-    gl4es_glFlush();
-    if (bld_glFlush) bld_glFlush();
+
+    /* Flush & finish GL4ES + GLES2 BEFORE reading pixels and BEFORE eglSwapBuffers! */
+    gl4es_glFinish();
+    if (bld_glFinish) bld_glFinish();
+    else if (bld_glFlush) bld_glFlush();
+
+    size_t bytes = (size_t)bld_w * (size_t)bld_h * 4u;
+    if (bytes > bld_frame_cap) {
+        free(bld_frame_buf);
+        bld_frame_buf = (uint8_t*)malloc(bytes);
+        bld_frame_cap = bld_frame_buf ? bytes : 0;
+    }
+
+    if (bld_frame_buf) {
+        bld_glReadPixels(0, 0, bld_w, bld_h, 0x1908u, 0x1401u, bld_frame_buf);
+    }
+
     if (bld_eglSwapBuffers) bld_eglSwapBuffers(bld_egl_dpy, bld_egl_surf);
 
+    if (!bld_frame_buf) return;
     const char* sock_path = getenv("BLD_GPU_SOCK");
     if (!sock_path || !sock_path[0]) return;
 
@@ -296,16 +317,6 @@ static void bld_egl_swap_and_send(void) {
     }
     if (bld_sock_fd < 0) return;
 
-    size_t bytes = (size_t)bld_w * (size_t)bld_h * 4u;
-    if (bytes > bld_frame_cap) {
-        free(bld_frame_buf);
-        bld_frame_buf = (uint8_t*)malloc(bytes);
-        bld_frame_cap = bld_frame_buf ? bytes : 0;
-    }
-    if (!bld_frame_buf) return;
-
-    bld_glReadPixels(0, 0, bld_w, bld_h, 0x1908u, 0x1401u, bld_frame_buf);
-
     uint32_t hdr[2] = { (uint32_t)bld_w, (uint32_t)bld_h };
     if (send(bld_sock_fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(hdr)) {
         close(bld_sock_fd); bld_sock_fd = -1; return;
@@ -316,11 +327,18 @@ static void bld_egl_swap_and_send(void) {
         if (n <= 0) { close(bld_sock_fd); bld_sock_fd = -1; return; }
         sent += (size_t)n;
     }
-    if (bld_frames_sent == 0) {
-        fprintf(stderr, "[bld-egl] First frame sent to GameActivity (%dx%d)!\n", bld_w, bld_h);
+    bld_frames_sent++;
+    if (bld_frames_sent == 1 || bld_frames_sent == 2 || bld_frames_sent == 5 || (bld_frames_sent % 10 == 0)) {
+        size_t non_black = 0;
+        size_t px_count = (size_t)bld_w * (size_t)bld_h;
+        for (size_t i = 0; i < px_count; i += 16) {
+            const uint8_t* p = bld_frame_buf + i * 4u;
+            if (p[0] > 4 || p[1] > 4 || p[2] > 4) non_black++;
+        }
+        fprintf(stderr, "[bld-egl] Frame #%d sent (%dx%d, sampledNonBlack=%zu)\n",
+                bld_frames_sent, bld_w, bld_h, non_black);
         fflush(stderr);
     }
-    bld_frames_sent++;
 }
 '''
 
@@ -333,20 +351,19 @@ static void bld_egl_swap_and_send(void) {
     src = src[:m.start()] + bridge + "\n" + m.group(1) + intercept + src[m.end():]
     with open(hint_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(src)
-    print("Patched gl4es/src/gl/hint.c with BLD EGL/IPC bridge + 32-bit string pool cleanly!")
+    print("Patched gl4es/src/gl/hint.c cleanly!")
 
-# Wrap gl4es_glGetString and gl4es_glGetStringi so:
-# 1) bld_egl_ensure_init() runs before glstate access
-# 2) every returned string pointer is guaranteed < 4GB via bld_to_32bit_str()
-def wrap_getstring_func(cs, func_name):
+# Helper to wrap any string-returning GL or GLX function with bld_to_32bit_str()
+def wrap_str_func(cs, ret_type_re, func_name, call_ensure_init=False):
     pat = re.compile(
-        r'(const\s+GLubyte\s*\*\s*(?:APIENTRY_GL4ES\s+)?)' + re.escape(func_name) + r'(\s*\([^)]*\)\s*\{)'
+        r'((' + ret_type_re + r')\s*(?:APIENTRY_GL4ES\s+)?)' + re.escape(func_name) + r'(\s*\([^)]*\)\s*\{)'
     )
     m = pat.search(cs)
     if not m or (func_name + "_impl") in cs:
         return cs, False
-    # Extract parameter names for forwarding
-    sig = m.group(2)
+    full_ret = m.group(1)
+    base_ret = m.group(2).strip()
+    sig = m.group(3)
     params_str = sig[sig.find("(")+1:sig.rfind(")")]
     arg_names = []
     for p in params_str.split(","):
@@ -355,15 +372,16 @@ def wrap_getstring_func(cs, func_name):
             continue
         arg_names.append(p.split()[-1].lstrip("*"))
     args_call = ", ".join(arg_names)
+    init_line = "    bld_egl_ensure_init();\n" if call_ensure_init else ""
     decl = (
         "extern void bld_egl_ensure_init(void);\n"
         "extern const unsigned char* bld_to_32bit_str(const unsigned char* s);\n"
-        f"static const GLubyte* {func_name}_impl({params_str});\n"
-        f"{m.group(1)}{func_name}({params_str}) {{\n"
-        "    bld_egl_ensure_init();\n"
-        f"    return (const GLubyte*)bld_to_32bit_str((const unsigned char*){func_name}_impl({args_call}));\n"
+        f"static {base_ret} {func_name}_impl({params_str});\n"
+        f"{full_ret}{func_name}({params_str}) {{\n"
+        f"{init_line}"
+        f"    return ({base_ret})bld_to_32bit_str((const unsigned char*){func_name}_impl({args_call}));\n"
         "}\n"
-        f"static const GLubyte* {func_name}_impl{sig}"
+        f"static {base_ret} {func_name}_impl{sig}"
     )
     cs = cs[:m.start()] + decl + cs[m.end():]
     return cs, True
@@ -374,9 +392,9 @@ for cpath in sorted(glob.glob(os.path.join(gl_dir, "*.c"))):
         cs = f.read()
     changed = False
     for fn in ("gl4es_glGetString", "gl4es_glGetStringi"):
-        cs, ok = wrap_getstring_func(cs, fn)
+        cs, ok = wrap_str_func(cs, r'const\s+GLubyte\s*\*', fn, call_ensure_init=True)
         if ok:
-            print(f"Wrapped {fn} in {os.path.basename(cpath)} with bld_to_32bit_str()!")
+            print(f"Wrapped {fn} in {os.path.basename(cpath)}!")
             changed = True
             if fn == "gl4es_glGetString":
                 patched_getstr = True
@@ -385,6 +403,28 @@ for cpath in sorted(glob.glob(os.path.join(gl_dir, "*.c"))):
             f.write(cs)
 
 assert patched_getstr, "gl4es_glGetString not found in gl4es/src/gl/*.c!"
+
+# Also wrap GLX string-returning functions (glXGetClientString, glXQueryServerString, glXQueryExtensionsString)
+glx_targets = (
+    "gl4es_glXGetClientString", "glXGetClientString",
+    "gl4es_glXQueryServerString", "glXQueryServerString",
+    "gl4es_glXQueryExtensionsString", "glXQueryExtensionsString",
+)
+glx_wrapped = 0
+for cpath in sorted(glob.glob(os.path.join(glx_dir, "*.c"))):
+    with open(cpath, "r", encoding="utf-8", errors="ignore") as f:
+        cs = f.read()
+    changed = False
+    for fn in glx_targets:
+        cs, ok = wrap_str_func(cs, r'const\s+char\s*\*', fn, call_ensure_init=False)
+        if ok:
+            print(f"Wrapped {fn} in glx/{os.path.basename(cpath)}!")
+            changed = True
+            glx_wrapped += 1
+    if changed:
+        with open(cpath, "w", encoding="utf-8", newline="\n") as f:
+            f.write(cs)
+print(f"Total GLX string functions wrapped: {glx_wrapped}")
 PYEOF
 
 mkdir -p "$WORK_DIR/gl4es-build"
