@@ -71,6 +71,51 @@ if [ ! -d "$WORK_DIR/mesa/.git" ]; then
   git clone --depth 1 --branch mesa-24.2.8 https://gitlab.freedesktop.org/mesa/mesa.git "$WORK_DIR/mesa"
 fi
 
+# Upstream Mesa MR 38298 fix: glibc 2.43+ defines once_flag/call_once in <stdlib.h>
+python3 - "$WORK_DIR/mesa" << 'PY'
+import os, re, sys
+
+mesa = sys.argv[1]
+th_h = os.path.join(mesa, "src/c11/threads.h")
+th_c = os.path.join(mesa, "src/c11/impl/threads_posix.c")
+
+with open(th_h, "r") as f:
+    src = f.read()
+
+if "__once_flag_defined" not in src:
+    src, n1 = re.subn(
+        r'(typedef\s+pthread_once_t\s+once_flag;\s*\n#\s*define\s+ONCE_FLAG_INIT\s+PTHREAD_ONCE_INIT)',
+        r'#ifndef __once_flag_defined\n\1\n#endif',
+        src,
+        count=1,
+    )
+    src, n2 = re.subn(
+        r'(void\s+call_once\s*\(\s*once_flag\s*\*\s*,\s*void\s*\(\*\)\(void\)\s*\)\s*;)',
+        r'#ifndef __once_flag_defined\n\1\n#endif',
+        src,
+        count=1,
+    )
+    assert n1 == 1 and n2 == 1, f"Failed patching threads.h (n1={n1}, n2={n2})"
+    with open(th_h, "w") as f:
+        f.write(src)
+
+with open(th_c, "r") as f:
+    src = f.read()
+
+if "__once_flag_defined" not in src:
+    src, n3 = re.subn(
+        r'(void\s*\n\s*call_once\s*\(\s*once_flag\s*\*\s*flag\s*,\s*void\s*\(\*\s*func\s*\)\s*\(\s*void\s*\)\s*\)\s*\{[^}]*\})',
+        r'#ifndef __once_flag_defined\n\1\n#endif',
+        src,
+        count=1,
+    )
+    assert n3 == 1, f"Failed patching threads_posix.c (n3={n3})"
+    with open(th_c, "w") as f:
+        f.write(src)
+
+print("Patched Mesa c11/threads for glibc 2.43 cleanly!")
+PY
+
 cd "$WORK_DIR/mesa"
 meson setup "$WORK_DIR/build" \
   --cross-file "$WORK_DIR/aarch64-cross.txt" \
