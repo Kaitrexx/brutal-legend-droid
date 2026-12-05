@@ -172,8 +172,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         runOnUiThread {
             if (isFinishing) return@runOnUiThread
-            logOverlayText.append("$line
-")
+            logOverlayText.append("$line\n")
             if (logOverlayText.length() > 40_000) {
                 logOverlayText.text = logOverlayText.text.takeLast(30_000)
             }
