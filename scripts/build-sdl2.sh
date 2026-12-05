@@ -19,7 +19,7 @@ import os, re, sys
 
 off_dir = sys.argv[1]
 
-# 1. Replace SDL_offscreenopengles.c with libGL.so.1 bridge
+# 1. Replace SDL_offscreenopengles.c with libGL.so.1 bridge + diagnostics
 gles_c = os.path.join(off_dir, "SDL_offscreenopengles.c")
 with open(gles_c, "w", encoding="utf-8", newline="\n") as f:
     f.write(r'''#include "../../SDL_internal.h"
@@ -31,6 +31,7 @@ with open(gles_c, "w", encoding="utf-8", newline="\n") as f:
 #include "SDL_offscreenwindow.h"
 #include <dlfcn.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define BLD_HINT_INIT_CONTEXT 0xB1D00001u
 #define BLD_HINT_SWAP_BUFFERS 0xB1D00002u
@@ -42,6 +43,7 @@ static void* bld_gl_handle = NULL;
 static bld_glHint_fn bld_glHint = NULL;
 static bld_glXGetProcAddress_fn bld_glXGetProc = NULL;
 static int bld_swap_interval = 0;
+static int bld_logged_swap = 0;
 
 int OFFSCREEN_GLES_LoadLibrary(_THIS, const char *path)
 {
@@ -50,12 +52,20 @@ int OFFSCREEN_GLES_LoadLibrary(_THIS, const char *path)
     if (!bld_gl_handle) {
         bld_gl_handle = dlopen("libGL.so.1", RTLD_LAZY | RTLD_GLOBAL);
         if (!bld_gl_handle) {
+            fprintf(stderr, "[bld-sdl] dlopen(libGL.so.1) failed: %s\n", dlerror());
+            fflush(stderr);
             return SDL_SetError("BLD: dlopen(libGL.so.1) failed: %s", dlerror());
         }
         bld_glHint = (bld_glHint_fn)dlsym(bld_gl_handle, "glHint");
         bld_glXGetProc = (bld_glXGetProcAddress_fn)dlsym(bld_gl_handle, "glXGetProcAddress");
         if (!bld_glXGetProc) {
             bld_glXGetProc = (bld_glXGetProcAddress_fn)dlsym(bld_gl_handle, "glXGetProcAddressARB");
+        }
+        fprintf(stderr, "[bld-sdl] LoadLibrary OK (glHint=%p, glXGetProc=%p)\n",
+                (void*)bld_glHint, (void*)bld_glXGetProc);
+        fflush(stderr);
+        if (bld_glHint) {
+            bld_glHint(BLD_HINT_INIT_CONTEXT, (1280u << 16) | 720u);
         }
     }
     return 0;
@@ -95,6 +105,8 @@ SDL_GLContext OFFSCREEN_GLES_CreateContext(_THIS, SDL_Window *window)
         w = (unsigned int)window->w;
         h = (unsigned int)window->h;
     }
+    fprintf(stderr, "[bld-sdl] CreateContext %ux%u\n", w, h);
+    fflush(stderr);
     if (bld_glHint) {
         bld_glHint(BLD_HINT_INIT_CONTEXT, ((w & 0xFFFFu) << 16) | (h & 0xFFFFu));
     }
@@ -116,6 +128,11 @@ int OFFSCREEN_GLES_SwapWindow(_THIS, SDL_Window *window)
 {
     (void)_this;
     (void)window;
+    if (!bld_logged_swap) {
+        fprintf(stderr, "[bld-sdl] First SwapWindow called!\n");
+        fflush(stderr);
+        bld_logged_swap = 1;
+    }
     if (bld_glHint) {
         bld_glHint(BLD_HINT_SWAP_BUFFERS, 0u);
     }
@@ -179,11 +196,12 @@ vsrc = vsrc.replace("SDL_EGL_GetSwapInterval", "OFFSCREEN_GLES_GetSwapInterval")
 with open(vid_c, "w", encoding="utf-8", newline="\n") as f:
     f.write(vsrc)
 
-# 4. Update SDL_offscreenwindow.c to skip SDL_EGL_CreateOffscreenSurface / DestroySurface
+# 4. Update SDL_offscreenwindow.c: bypass !_this->egl_data guard and SDL_EGL_* calls
 win_c = os.path.join(off_dir, "SDL_offscreenwindow.c")
 with open(win_c, "r", encoding="utf-8") as f:
     wsrc = f.read()
 
+wsrc = re.sub(r'if\s*\(\s*!_this->egl_data\s*\)', 'if (0 /* BLD: EGL managed in ARM64 libGL.so.1 */)', wsrc)
 wsrc = re.sub(
     r'offscreen_window->egl_surface\s*=\s*SDL_EGL_CreateOffscreenSurface\([^;]*\);',
     'offscreen_window->egl_surface = (EGLSurface)(uintptr_t)1;',

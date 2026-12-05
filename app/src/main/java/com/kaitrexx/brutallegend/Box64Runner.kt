@@ -33,6 +33,13 @@ class Box64Runner(private val ctx: Context) {
         false
     }
 
+    private fun apkStamp(): String = try {
+        val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+        "apk_${info.lastUpdateTime}"
+    } catch (_: Throwable) {
+        "apk_v10"
+    }
+
     private fun copyAssetRecursive(assetPath: String, target: File): Int {
         val children = ctx.assets.list(assetPath) ?: emptyArray()
         if (children.isNotEmpty()) {
@@ -52,18 +59,19 @@ class Box64Runner(private val ctx: Context) {
     }
 
     private fun extractAssetsOnce(assetSubdir: String, targetDir: File, log: (String) -> Unit) {
-        val marker = File(targetDir, ".extracted_v9")
-        if (marker.exists()) return
+        val stamp = apkStamp()
+        val marker = File(targetDir, ".extracted_stamp")
+        if (marker.exists() && marker.readText().trim() == stamp) return
         if (targetDir.exists()) targetDir.deleteRecursively()
         targetDir.mkdirs()
         val count = copyAssetRecursive(assetSubdir, targetDir)
-        marker.writeText("ok")
+        marker.writeText(stamp)
         log("[runtime] $assetSubdir çıxarıldı: $count fayl -> ${targetDir.absolutePath}")
     }
 
-    private fun stageExecutable(src: File, dst: File, log: (String) -> Unit): Boolean {
+    private fun stageExecutable(src: File, dst: File, force: Boolean = false, log: (String) -> Unit): Boolean {
         dst.parentFile?.mkdirs()
-        val needCopy = !dst.exists() || dst.length() != src.length()
+        val needCopy = force || !dst.exists() || dst.length() != src.length() || dst.lastModified() < src.lastModified()
         if (needCopy) {
             log("[stage] Kopyalanır (+x): ${src.name} (${src.length() / (1024 * 1024)} MB) -> ${dst.absolutePath}")
             src.inputStream().use { input ->
@@ -114,6 +122,12 @@ class Box64Runner(private val ctx: Context) {
         log: (String) -> Unit,
         onDone: () -> Unit
     ) {
+        // Əvvəlcə runtime fayllarını (xüsusilə yeni sdl2, gllibs, mesa) APK-dan çıxarırıq
+        if (prepareRuntime(log) == null) {
+            onDone()
+            return
+        }
+
         val srcBinary = File(gameDir, GameScanner.BINARY_NAME)
         if (!srcBinary.exists()) {
             log("[box64] XƏTA: ${srcBinary.absolutePath} tapılmadı.")
@@ -123,11 +137,14 @@ class Box64Runner(private val ctx: Context) {
 
         val binDir = File(ctx.filesDir, "bin").apply { mkdirs() }
         val stagedBin = File(binDir, GameScanner.BINARY_NAME)
-        if (!stageExecutable(srcBinary, stagedBin, log)) {
+        if (!stageExecutable(srcBinary, stagedBin, false, log)) {
             log("[box64] XƏTA: ${stagedBin.absolutePath} icra icazəsi (+x) ala bilmədi.")
             onDone()
             return
         }
+
+        val sdlDir = File(ctx.filesDir, "sdl2")
+        val customSdl = File(sdlDir, "libSDL2-2.0.so.0")
 
         val stagedLibDir = File(binDir, "lib").apply { mkdirs() }
         val srcLibDir = File(gameDir, "lib")
@@ -135,10 +152,16 @@ class Box64Runner(private val ctx: Context) {
             val libs = srcLibDir.listFiles()?.filter { it.isFile }?.sortedBy { it.name } ?: emptyList()
             log("[game/lib] (${libs.size} fayl): ${libs.joinToString(", ") { it.name }}")
             for (lib in libs) {
-                stageExecutable(lib, File(stagedLibDir, lib.name), log)
+                if (lib.name == "libSDL2-2.0.so.0" && customSdl.exists()) continue
+                stageExecutable(lib, File(stagedLibDir, lib.name), false, log)
             }
         } else {
             log("[game/lib] qovluğu tapılmadı.")
+        }
+
+        // Öz 32-bit x86 SDL2 (offscreen + libGL.so.1 körpüsü) faylımızı bin/lib-ə qoyuruq
+        if (customSdl.exists()) {
+            stageExecutable(customSdl, File(stagedLibDir, "libSDL2-2.0.so.0"), false, log)
         }
 
         var linked = 0
@@ -156,16 +179,9 @@ class Box64Runner(private val ctx: Context) {
         log("[stage] $linked oyun fayl/qovluğu bin/ içinə symlink edildi.")
 
         val x86Dir = File(ctx.filesDir, "x86lib")
-        val sdlDir = File(ctx.filesDir, "sdl2")
         val mesaDir = File(ctx.filesDir, "mesa")
         val homeDir = File(ctx.filesDir, "home").apply { mkdirs() }
         val tmpDir = File(ctx.filesDir, "tmp").apply { mkdirs() }
-
-        // Öz 32-bit x86 SDL2 (offscreen + BLD_GPU_SOCK) faylımızı bin/lib-in içinə üstün qoyuruq
-        val customSdl = File(sdlDir, "libSDL2-2.0.so.0")
-        if (customSdl.exists()) {
-            stageExecutable(customSdl, File(stagedLibDir, "libSDL2-2.0.so.0"), log)
-        }
 
         val env = linkedMapOf(
             "HOME" to homeDir.absolutePath,

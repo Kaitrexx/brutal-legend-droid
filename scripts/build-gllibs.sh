@@ -13,12 +13,13 @@ if [ ! -d "$WORK_DIR/gl4es/.git" ]; then
   git clone --depth 1 https://github.com/ptitSeb/gl4es.git "$WORK_DIR/gl4es"
 fi
 
-# Patch gl4es/src/gl/hint.c with ARM64 native Mesa EGL Pbuffer + BLD_GPU_SOCK frame sender
-python3 - "$WORK_DIR/gl4es/src/gl/hint.c" << 'PYEOF'
-import re, sys
+# Patch gl4es/src/gl/hint.c + gl4es_glGetString with ARM64 native Mesa EGL Pbuffer + BLD_GPU_SOCK frame sender
+python3 - "$WORK_DIR/gl4es/src/gl" << 'PYEOF'
+import glob, os, re, sys
 
-path = sys.argv[1]
-with open(path, "r", encoding="utf-8") as f:
+gl_dir = sys.argv[1]
+hint_path = os.path.join(gl_dir, "hint.c")
+with open(hint_path, "r", encoding="utf-8") as f:
     src = f.read()
 
 if "BLD_HINT_INIT_CONTEXT" not in src:
@@ -52,6 +53,7 @@ typedef void (*pfn_glFlush)(void);
 typedef const unsigned char* (*pfn_glGetString)(unsigned int);
 
 static int bld_egl_ready = 0;
+static int bld_egl_in_progress = 0;
 static void* bld_egl_dpy = NULL;
 static void* bld_egl_surf = NULL;
 static void* bld_egl_ctx = NULL;
@@ -75,16 +77,21 @@ static void bld_egl_init_and_bind(unsigned int mode) {
     }
 
     if (!bld_egl_ready) {
+        if (bld_egl_in_progress) return;
+        bld_egl_in_progress = 1;
+
         void* h_egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
         if (!h_egl) {
             fprintf(stderr, "[bld-egl] dlopen(libEGL.so.1) failed: %s\n", dlerror());
             fflush(stderr);
+            bld_egl_in_progress = 0;
             return;
         }
         void* h_gles = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_GLOBAL);
         if (!h_gles) {
             fprintf(stderr, "[bld-egl] dlopen(libGLESv2.so.2) failed: %s\n", dlerror());
             fflush(stderr);
+            bld_egl_in_progress = 0;
             return;
         }
 
@@ -104,6 +111,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         if (!f_getDisplay || !f_init || !f_bindAPI || !f_choose || !f_pbuf || !f_ctx || !bld_eglMakeCurrent) {
             fprintf(stderr, "[bld-egl] Missing core EGL symbols!\n");
             fflush(stderr);
+            bld_egl_in_progress = 0;
             return;
         }
 
@@ -112,6 +120,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         if (!bld_egl_dpy || !f_init(bld_egl_dpy, &maj, &min)) {
             fprintf(stderr, "[bld-egl] eglInitialize failed (err=0x%x)\n", f_err ? f_err() : 0);
             fflush(stderr);
+            bld_egl_in_progress = 0;
             return;
         }
         f_bindAPI(0x30A0u); /* EGL_OPENGL_ES_API */
@@ -131,6 +140,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         if (!f_choose(bld_egl_dpy, cfg_attrs, &cfg, 1, &num_cfg) || num_cfg < 1) {
             fprintf(stderr, "[bld-egl] eglChooseConfig failed (err=0x%x)\n", f_err ? f_err() : 0);
             fflush(stderr);
+            bld_egl_in_progress = 0;
             return;
         }
 
@@ -148,12 +158,14 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         if (!bld_egl_surf || !bld_egl_ctx) {
             fprintf(stderr, "[bld-egl] surface/context creation failed (err=0x%x)\n", f_err ? f_err() : 0);
             fflush(stderr);
+            bld_egl_in_progress = 0;
             return;
         }
 
         if (!bld_eglMakeCurrent(bld_egl_dpy, bld_egl_surf, bld_egl_surf, bld_egl_ctx)) {
             fprintf(stderr, "[bld-egl] eglMakeCurrent failed (err=0x%x)\n", f_err ? f_err() : 0);
             fflush(stderr);
+            bld_egl_in_progress = 0;
             return;
         }
 
@@ -167,11 +179,18 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         setenv("LIBGL_EGL", "libEGL.so.1", 0);
         initialize_gl4es();
         bld_egl_ready = 1;
+        bld_egl_in_progress = 0;
         return;
     }
 
     if (bld_eglMakeCurrent && bld_egl_dpy && bld_egl_surf && bld_egl_ctx) {
         bld_eglMakeCurrent(bld_egl_dpy, bld_egl_surf, bld_egl_surf, bld_egl_ctx);
+    }
+}
+
+void bld_egl_ensure_init(void) {
+    if (!bld_egl_ready && !bld_egl_in_progress) {
+        bld_egl_init_and_bind((1280u << 16) | 720u);
     }
 }
 
@@ -235,9 +254,25 @@ static void bld_egl_swap_and_send(void) {
         "    if (pname == BLD_HINT_SWAP_BUFFERS) { bld_egl_swap_and_send(); return; }\n"
     )
     src = src[:m.start()] + bridge + "\n" + m.group(1) + intercept + src[m.end():]
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
+    with open(hint_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(src)
     print("Patched gl4es/src/gl/hint.c with BLD EGL/IPC bridge cleanly!")
+
+# Also guard gl4es_glGetString so glstate can never be NULL on early GL queries
+patched_getstr = False
+for cpath in sorted(glob.glob(os.path.join(gl_dir, "*.c"))):
+    with open(cpath, "r", encoding="utf-8", errors="ignore") as f:
+        cs = f.read()
+    m = re.search(r'(const\s+GLubyte\s*\*\s*(?:APIENTRY_GL4ES\s+)?gl4es_glGetString\s*\([^)]*\)\s*\{)', cs)
+    if m:
+        if "bld_egl_ensure_init" not in cs:
+            cs = cs[:m.start()] + "extern void bld_egl_ensure_init(void);\n" + m.group(1) + "\n    bld_egl_ensure_init();\n" + cs[m.end():]
+            with open(cpath, "w", encoding="utf-8", newline="\n") as f:
+                f.write(cs)
+            print(f"Patched {os.path.basename(cpath)} with bld_egl_ensure_init()!")
+        patched_getstr = True
+        break
+assert patched_getstr, "gl4es_glGetString not found in gl4es/src/gl/*.c!"
 PYEOF
 
 mkdir -p "$WORK_DIR/gl4es-build"
