@@ -27,7 +27,9 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: Prefs
+    private lateinit var box64Runner: Box64Runner
     private val executor = Executors.newSingleThreadExecutor()
+    private val runnerExecutor = Executors.newSingleThreadExecutor()
 
     private var vulkanMajor = 0
     private var vulkanMinor = 0
@@ -61,7 +63,8 @@ class MainActivity : AppCompatActivity() {
         prefs = Prefs(this)
 
         binding.titleText.text = getString(R.string.app_name)
-        log("${getString(R.string.app_name)} v${versionName()} - Mərhələ 2")
+        box64Runner = Box64Runner(this)
+        log("${getString(R.string.app_name)} v${versionName()} - Mərhələ 3A")
 
         startNativeLogPipe()
         restoreGraphicsMode()
@@ -75,6 +78,9 @@ class MainActivity : AppCompatActivity() {
         binding.pickFolderButton.setOnClickListener { treePicker.launch(null) }
         binding.grantAccessButton.setOnClickListener { requestAllFilesAccess() }
         binding.rescanButton.setOnClickListener { scanGame() }
+        binding.box64TestButton.setOnClickListener { runBox64VersionTest() }
+        binding.launchGameButton.setOnClickListener { runGame3ATest() }
+        binding.stopProcessButton.setOnClickListener { box64Runner.stop { msg -> runOnUiThread { log(msg) } } }
         binding.clearLogButton.setOnClickListener { binding.logText.text = "" }
         binding.saveLogButton.setOnClickListener { saveLog() }
 
@@ -97,7 +103,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        box64Runner.stop {}
         executor.shutdown()
+        runnerExecutor.shutdownNow()
         if (logPipeStarted) {
             try {
                 NativeBridge.stopLogPipe()
@@ -309,6 +317,40 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             scanning = false
             binding.rescanButton.isEnabled = true
+        }
+    }
+
+    // ---------------------------------------------------------------- box64 (Mərhələ 3A)
+
+    private fun setRunningUi(running: Boolean) {
+        binding.box64TestButton.isEnabled = !running
+        binding.launchGameButton.isEnabled = !running
+        binding.stopProcessButton.isEnabled = running
+    }
+
+    private fun runBox64VersionTest() {
+        setRunningUi(true)
+        runnerExecutor.execute {
+            box64Runner.runVersionTest(
+                log = { msg -> runOnUiThread { if (!isFinishing) log(msg) } },
+                onDone = { runOnUiThread { if (!isFinishing) setRunningUi(false) } }
+            )
+        }
+    }
+
+    private fun runGame3ATest() {
+        val posix = prefs.posixPath ?: GameScanner.fallbackDir(this)?.absolutePath
+        if (posix == null) {
+            log("Əvvəlcə oyun qovluğunu seçin.")
+            return
+        }
+        setRunningUi(true)
+        runnerExecutor.execute {
+            box64Runner.runGameTest(
+                gameDir = File(posix),
+                log = { msg -> runOnUiThread { if (!isFinishing) log(msg) } },
+                onDone = { runOnUiThread { if (!isFinishing) setRunningUi(false) } }
+            )
         }
     }
 

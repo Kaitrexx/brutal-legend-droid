@@ -11,4 +11,7 @@
     <string name="game_folder">Oyun qovluğu</string>
     <string name="clear_log">Təmizlə</string>
     <string name="save_log">Logu saxla</string>
+    <string name="box64_test">Box64 Test (--version)</string>
+    <string name="launch_game_test">Oyunu işə sal (3A Test)</string>
+    <string name="stop_process">Dayandır</string>
 </resources>

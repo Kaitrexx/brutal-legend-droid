@@ -5,3 +5,7 @@ local.properties
 .idea/
 *.iml
 captures/
+.box64-build/
+app/src/main/jniLibs/
+app/src/main/assets/glibc/
+app/src/main/assets/x86lib/

@@ -294,7 +294,7 @@ std::string sanitizeUtf8(const std::string& s) {
     while (i < n) {
         const unsigned char c = static_cast<unsigned char>(s[i]);
         if (c < 0x80) {
-            if (c == '\t' || c >= 0x20) out.push_back(static_cast<char>(c));
+            if (c == '\n' || c == '\t' || c >= 0x20) out.push_back(static_cast<char>(c));
             else out.push_back('?');
             i++;
         } else if (c >= 0xC2 && c <= 0xDF && i + 1 < n &&
