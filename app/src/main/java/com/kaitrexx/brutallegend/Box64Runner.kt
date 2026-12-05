@@ -1,6 +1,7 @@
 package com.kaitrexx.brutallegend
 
 import android.content.Context
+import android.system.Os
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -23,6 +24,13 @@ class Box64Runner(private val ctx: Context) {
             }
             log("[box64] Proses dayandırıldı.")
         }
+    }
+
+    private fun isSymlink(f: File): Boolean = try {
+        Os.lstat(f.absolutePath)
+        true
+    } catch (_: Throwable) {
+        false
     }
 
     private fun extractAssetsOnce(assetSubdir: String, targetDir: File, log: (String) -> Unit) {
@@ -69,6 +77,22 @@ class Box64Runner(private val ctx: Context) {
         }
 
         val glibcDir = File(ctx.filesDir, "glibc")
+        // Buddha.bin.x86 /proc/self/exe qovluğundan data fayllarını axtardığı üçün
+        // oyun qovluğundakı bütün top-level fayl/qovluqları bin/ içinə symlink edirik (0 bayt)
+        var linked = 0
+        gameDir.listFiles()?.forEach { item ->
+            if (item.name == GameScanner.BINARY_NAME || item.name == "lib" || item.name == "log") return@forEach
+            val link = File(binDir, item.name)
+            try {
+                if (link.exists() || isSymlink(link)) link.delete()
+                Os.symlink(item.absolutePath, link.absolutePath)
+                linked++
+            } catch (t: Throwable) {
+                log("[stage] symlink xətası (${item.name}): ${t.message}")
+            }
+        }
+        log("[stage] $linked oyun fayl/qovluğu bin/ içinə symlink edildi.")
+
         val x86Dir = File(ctx.filesDir, "x86lib")
         val glDir = File(ctx.filesDir, "gllibs")
         extractAssetsOnce("glibc", glibcDir, log)
@@ -137,7 +161,7 @@ class Box64Runner(private val ctx: Context) {
         )
 
         runCommand(
-            workDir = gameDir,
+            workDir = binDir,
             extraEnv = env,
             box64Args = listOf(stagedBin.absolutePath),
             log = log,
