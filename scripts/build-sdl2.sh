@@ -156,19 +156,15 @@ extern void OFFSCREEN_GLES_DeleteContext(_THIS, SDL_GLContext context);
 extern int OFFSCREEN_GLES_SetSwapInterval(_THIS, int interval);
 extern int OFFSCREEN_GLES_GetSwapInterval(_THIS);
 """
-if "OFFSCREEN_GLES_GetProcAddress" not in hsrc:
-    hsrc = re.sub(r'#define\s+OFFSCREEN_GLES_GetProcAddress\b.*', '', hsrc)
-    hsrc = re.sub(r'#define\s+OFFSCREEN_GLES_UnloadLibrary\b.*', '', hsrc)
-    hsrc = re.sub(r'#define\s+OFFSCREEN_GLES_DeleteContext\b.*', '', hsrc)
-    hsrc = re.sub(r'#define\s+OFFSCREEN_GLES_SetSwapInterval\b.*', '', hsrc)
-    hsrc = re.sub(r'#define\s+OFFSCREEN_GLES_GetSwapInterval\b.*', '', hsrc)
+hsrc = re.sub(r'^\s*#\s*define\s+OFFSCREEN_GLES_(GetProcAddress|UnloadLibrary|DeleteContext|SetSwapInterval|GetSwapInterval)\b.*$', '', hsrc, flags=re.M)
+if "extern void *OFFSCREEN_GLES_GetProcAddress" not in hsrc:
     anchor = "OFFSCREEN_GLES_SwapWindow"
     idx = hsrc.find(anchor)
     assert idx != -1, "OFFSCREEN_GLES_SwapWindow not found in header!"
     nl = hsrc.find("\n", idx)
     hsrc = hsrc[:nl+1] + decls + hsrc[nl+1:]
-    with open(gles_h, "w", encoding="utf-8", newline="\n") as f:
-        f.write(hsrc)
+with open(gles_h, "w", encoding="utf-8", newline="\n") as f:
+    f.write(hsrc)
 
 # 3. Update SDL_offscreenvideo.c so device->GL_* never points directly to SDL_EGL_*
 vid_c = os.path.join(off_dir, "SDL_offscreenvideo.c")
