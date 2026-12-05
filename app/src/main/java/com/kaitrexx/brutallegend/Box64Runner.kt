@@ -126,6 +126,7 @@ class Box64Runner(private val ctx: Context) {
             "BOX64_SHOWBT" to "1",
             "BOX64_DYNAREC" to "1",
             "BOX64_BOX32" to "1",
+            "BOX64_ALLOWMISSINGLIBS" to "1",
             "BOX64_LD_LIBRARY_PATH" to "${stagedLibDir.absolutePath}:${x86Dir.absolutePath}",
             "SDL_AUDIODRIVER" to "dummy",
             "SDL_VIDEODRIVER" to "dummy"
@@ -159,18 +160,11 @@ class Box64Runner(private val ctx: Context) {
         }
         val (ldSo, box64, glibcDir) = prep
 
-        val b32wrap = File(ctx.applicationInfo.nativeLibraryDir, "libb32wrap.so")
-        val cmd = mutableListOf<String>()
-        if (b32wrap.exists()) {
-            cmd.add(b32wrap.absolutePath)
-        }
-        cmd.addAll(
-            listOf(
-                ldSo.absolutePath,
-                "--library-path",
-                glibcDir.absolutePath,
-                box64.absolutePath
-            )
+        val cmd = mutableListOf(
+            ldSo.absolutePath,
+            "--library-path",
+            glibcDir.absolutePath,
+            box64.absolutePath
         )
         cmd.addAll(box64Args)
 
