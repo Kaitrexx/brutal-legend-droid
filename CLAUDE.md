@@ -12,11 +12,18 @@ Brutal Legend-in DRM-free itch.io Linux (x86-32, OpenGL, `Buddha.bin.x86`) versi
 
 ## Yol xəritəsi
 
-### Mərhələ 1 (hazırkı)
+### Mərhələ 1 (tamamlandı)
 Android Gradle + NDK/CMake skeleti, cihazın GPU/Vulkan versiyasını oxumaq (`dlopen("libvulkan.so")` ilə, Vulkan olmayan cihazda crash olmadan) və GitHub Actions ilə avtomatik APK yığımı.
 
-### Mərhələ 2
+### Mərhələ 2 (hazırkı, v0.2.0)
 Oyun qovluğunu seçmək (SAF), `Buddha.bin.x86` faylını yoxlamaq və real vaxtda ekranda log (stdout/stderr) göstərmək.
+
+Mərhələ 2 daxilində:
+- SAF qovluq seçimi (`ACTION_OPEN_DOCUMENT_TREE`), `takePersistableUriPermission`, URI -> POSIX yol çevirməsi; qrafika rejimi və qovluq `SharedPreferences`-də saxlanır
+- `MANAGE_EXTERNAL_STORAGE` (Android 11+) sorğusu; fallback: `Android/data/com.kaitrexx.brutallegend/files/game/`
+- `Buddha.bin.x86` axtarışı, fayl sayı və ümumi ölçü
+- C++ 32-bit ELF analizatoru (`inspectElf`): `EI_CLASS`, `e_machine`, `DT_NEEDED` siyahısı (Mərhələ 3 üçün lazım olan 32-bit kitabxanalar)
+- stdout/stderr -> `pipe()` + `dup2()` -> arxa fon thread -> JNI callback -> log konsolu; "Təmizlə" və "Logu saxla" (`files/logs/`)
 
 ### Mərhələ 3
 Box86 (x86-32 -> ARM64) + minimal 32-bit Linux kitabxanaları + ikili qrafika backend-i: **Vulkan 1.1+ (Zink)** və ehtiyat kimi **OpenGL ES 3.0+ (GL4ES)** (bütün telefonlarla uyğunluq üçün).

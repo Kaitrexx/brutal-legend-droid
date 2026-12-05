@@ -1,0 +1,27 @@
+package com.kaitrexx.brutallegend
+
+import android.content.Context
+
+/** Qrafika rejimi və seçilmiş oyun qovluğu üçün SharedPreferences. */
+class Prefs(context: Context) {
+    private val sp = context.getSharedPreferences("bldroid_prefs", Context.MODE_PRIVATE)
+
+    /** 0 = Auto, 1 = Vulkan 1.1+, 2 = GLES */
+    var graphicsMode: Int
+        get() = sp.getInt(KEY_MODE, 0)
+        set(value) = sp.edit().putInt(KEY_MODE, value).apply()
+
+    var treeUri: String?
+        get() = sp.getString(KEY_TREE_URI, null)
+        set(value) = sp.edit().putString(KEY_TREE_URI, value).apply()
+
+    var posixPath: String?
+        get() = sp.getString(KEY_POSIX_PATH, null)
+        set(value) = sp.edit().putString(KEY_POSIX_PATH, value).apply()
+
+    private companion object {
+        const val KEY_MODE = "graphics_mode"
+        const val KEY_TREE_URI = "game_tree_uri"
+        const val KEY_POSIX_PATH = "game_posix_path"
+    }
+}

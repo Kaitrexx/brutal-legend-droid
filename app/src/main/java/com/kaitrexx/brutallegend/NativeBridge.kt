@@ -12,4 +12,17 @@ object NativeBridge {
     external fun getAbiInfo(): String
     external fun getVulkanApiVersion(): Int
     external fun getVulkanDetail(): String
+
+    /** 32-bit x86 ELF analizi (yol ilə). Çoxsətirli mətn qaytarır. */
+    external fun inspectElf(path: String): String
+
+    /** Eyni analiz, açıq fayl deskriptoru ilə (SAF üçün). */
+    external fun inspectElfFd(fd: Int): String
+
+    /** stdout/stderr-i pipe-a yönləndirir və hər sətri listener-ə ötürür. */
+    external fun startLogPipe(listener: LogListener): Boolean
+    external fun stopLogPipe()
+
+    /** printf/fprintf(stderr) ilə pipe-ı yoxlayır. */
+    external fun runPipeSelfTest()
 }

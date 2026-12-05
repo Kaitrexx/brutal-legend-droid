@@ -6,4 +6,9 @@
     <string name="mode_vulkan">Vulkan 1.1+</string>
     <string name="mode_gles">GLES</string>
     <string name="pick_folder">Oyun qovluğunu seç</string>
+    <string name="grant_access">Bütün fayllara giriş ver</string>
+    <string name="rescan">Yenidən yoxla</string>
+    <string name="game_folder">Oyun qovluğu</string>
+    <string name="clear_log">Təmizlə</string>
+    <string name="save_log">Logu saxla</string>
 </resources>
