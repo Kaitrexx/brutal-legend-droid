@@ -222,6 +222,9 @@ wsrc = re.sub(
     '/* BLD: EGL surface managed in ARM64 libGL.so.1 */',
     wsrc,
 )
+# Ensure SDL_events_c.h is included for SDL_SetKeyboardFocus / SDL_SetMouseFocus
+if "SDL_events_c.h" not in wsrc:
+    wsrc = wsrc.replace('#include "SDL_offscreenwindow.h"', '#include "SDL_offscreenwindow.h"\n#include "../../events/SDL_events_c.h"', 1)
 # Grant SHOWN + INPUT_FOCUS + MOUSE_FOCUS so games waiting for window focus start rendering immediately
 wsrc = re.sub(
     r'(\bwindow->driverdata\s*=\s*offscreen_window;)',
@@ -243,7 +246,7 @@ if os.path.exists(ev_c):
             "\n    static unsigned long bld_pump_cnt = 0;\n"
             "    bld_pump_cnt++;\n"
             "    if (bld_pump_cnt == 1 || bld_pump_cnt == 10 || bld_pump_cnt == 100 || (bld_pump_cnt % 1000 == 0)) {\n"
-            '        fprintf(stderr, "[bld-sdl] PumpEvents #%lu\n", bld_pump_cnt);\n'
+                        r'        fprintf(stderr, "[bld-sdl] PumpEvents #%lu\n", bld_pump_cnt);' "\n"
             "        fflush(stderr);\n"
             "    }\n"
         )
