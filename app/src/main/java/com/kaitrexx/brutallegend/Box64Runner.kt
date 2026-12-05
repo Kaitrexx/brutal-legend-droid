@@ -95,7 +95,12 @@ class Box64Runner(private val ctx: Context) {
         )
     }
 
-    fun runGameTest(gameDir: File, log: (String) -> Unit, onDone: () -> Unit) {
+    fun runGameTest(
+        gameDir: File,
+        extraEnvOverrides: Map<String, String> = emptyMap(),
+        log: (String) -> Unit,
+        onDone: () -> Unit
+    ) {
         val srcBinary = File(gameDir, GameScanner.BINARY_NAME)
         if (!srcBinary.exists()) {
             log("[box64] XƏTA: ${srcBinary.absolutePath} tapılmadı.")
@@ -143,7 +148,7 @@ class Box64Runner(private val ctx: Context) {
         val homeDir = File(ctx.filesDir, "home").apply { mkdirs() }
         val tmpDir = File(ctx.filesDir, "tmp").apply { mkdirs() }
 
-        val env = mapOf(
+        val env = linkedMapOf(
             "HOME" to homeDir.absolutePath,
             "TMPDIR" to tmpDir.absolutePath,
             "BOX64_LOG" to "1",
@@ -158,6 +163,8 @@ class Box64Runner(private val ctx: Context) {
             "LIBGL_NOBANNER" to "0",
             "LIBGL_LOGSHADERERROR" to "1"
         )
+
+        env.putAll(extraEnvOverrides)
 
         runCommand(
             workDir = binDir,

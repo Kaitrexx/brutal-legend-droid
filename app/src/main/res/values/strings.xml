@@ -15,4 +15,5 @@
     <string name="launch_game_test">Oyunu işə sal (3A Test)</string>
     <string name="stop_process">Dayandır</string>
     <string name="open_game_screen">Oyunu başlat (Tam Ekran GPU)</string>
+    <string name="log_on_launch">Oyuna girəndə avtomatik log yaz</string>
 </resources>

@@ -1,6 +1,7 @@
 package com.kaitrexx.brutallegend
 
 import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -13,26 +14,49 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Tam ekranlı Hardware GPU SurfaceView (Mərhələ 3B-2A). */
+/** Tam ekranlı Hardware GPU SurfaceView + Box64 oyun başladıcısı + avtomatik log (Mərhələ 3B-2B). */
 class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var hudText: TextView
+    private lateinit var logOverlayScroll: ScrollView
+    private lateinit var logOverlayText: TextView
+    private lateinit var box64Runner: Box64Runner
 
+    private val gameExecutor = Executors.newSingleThreadExecutor()
     private val rendering = AtomicBoolean(false)
+    private val gameStarted = AtomicBoolean(false)
     private var renderThread: Thread? = null
+
     private var gpuInfoLine: String = "GPU hazırlanır..."
     private var graphicsMode: String = "Auto"
+    private var gameDirPath: String? = null
+    private var autoLogEnabled: Boolean = true
+    private var logWriter: BufferedWriter? = null
+    private val logLock = Any()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        box64Runner = Box64Runner(this)
+
         graphicsMode = intent.getStringExtra(EXTRA_GRAPHICS_MODE) ?: "Auto"
+        gameDirPath = intent.getStringExtra(EXTRA_GAME_DIR)
+        autoLogEnabled = intent.getBooleanExtra(EXTRA_AUTO_LOG, true)
+
+        openAutoLogFile()
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -50,7 +74,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         val hudBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(24, 16, 24, 16)
+            setPadding(20, 12, 20, 12)
             setBackgroundColor(0x99000000.toInt())
             gravity = Gravity.CENTER_VERTICAL
         }
@@ -58,26 +82,27 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         hudText = TextView(this).apply {
             setTextColor(0xFF80FF80.toInt())
             textSize = 12f
-            text = "Brutal Legend Droid | Rejim: $graphicsMode | $gpuInfoLine"
+            text = "Brutal Legend Droid | $graphicsMode | $gpuInfoLine"
+        }
+
+        val toggleLogBtn = Button(this).apply {
+            text = "Log"
+            textSize = 11f
+            setOnClickListener {
+                logOverlayScroll.visibility =
+                    if (logOverlayScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
         }
 
         val exitBtn = Button(this).apply {
             text = "Çıx"
-            textSize = 12f
+            textSize = 11f
             setOnClickListener { finish() }
         }
 
-        hudBar.addView(
-            hudText,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        hudBar.addView(
-            exitBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
+        hudBar.addView(hudText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        hudBar.addView(toggleLogBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        hudBar.addView(exitBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         root.addView(
             hudBar,
@@ -88,8 +113,72 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
         )
 
+        logOverlayText = TextView(this).apply {
+            setTextColor(0xFFCCFFCC.toInt())
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setPadding(16, 10, 16, 10)
+        }
+        logOverlayScroll = ScrollView(this).apply {
+            setBackgroundColor(0xB0000000.toInt())
+            visibility = if (autoLogEnabled) View.VISIBLE else View.GONE
+            addView(logOverlayText)
+        }
+        root.addView(
+            logOverlayScroll,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                320,
+                Gravity.BOTTOM
+            )
+        )
+
         setContentView(root)
         enableImmersiveMode()
+        appendGameLog("GameActivity açıldı (rejim=$graphicsMode, autoLog=$autoLogEnabled)")
+    }
+
+    private fun openAutoLogFile() {
+        if (!autoLogEnabled) return
+        val baseDir = gameDirPath?.let { File(it) }?.takeIf { it.isDirectory }
+            ?: GameScanner.fallbackDir(this)
+            ?: getExternalFilesDir("logs")
+            ?: return
+        try {
+            val logDir = File(baseDir, "log").apply { mkdirs() }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val logFile = File(logDir, "game_$stamp.txt")
+            synchronized(logLock) {
+                logWriter = BufferedWriter(FileWriter(logFile, true))
+            }
+            appendGameLog("Avtomatik log faylı: ${logFile.absolutePath}")
+        } catch (t: Throwable) {
+            appendGameLog("Avtomatik log faylı açıla bilmədi: ${t.message}")
+        }
+    }
+
+    private fun appendGameLog(msg: String) {
+        val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val line = "$time > $msg"
+        synchronized(logLock) {
+            try {
+                logWriter?.apply {
+                    write(line)
+                    newLine()
+                    flush()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        runOnUiThread {
+            if (isFinishing) return@runOnUiThread
+            logOverlayText.append("$line
+")
+            if (logOverlayText.length() > 40_000) {
+                logOverlayText.text = logOverlayText.text.takeLast(30_000)
+            }
+            logOverlayScroll.post { logOverlayScroll.fullScroll(View.FOCUS_DOWN) }
+        }
     }
 
     private fun enableImmersiveMode() {
@@ -121,13 +210,19 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         renderThread = Thread {
             val info = NativeBridge.initGpuSurface(holder.surface, sockPath)
             gpuInfoLine = info
+            appendGameLog("GPU Surface: $info")
             runOnUiThread {
-                hudText.text = "3B-2A GPU Surface | $graphicsMode | $gpuInfoLine"
+                hudText.text = "$graphicsMode | $gpuInfoLine"
             }
             if (!info.startsWith("OK|")) {
                 rendering.set(false)
                 return@Thread
             }
+
+            if (gameStarted.compareAndSet(false, true)) {
+                launchGameProcess(sockPath)
+            }
+
             var frames = 0
             var lastTime = System.nanoTime()
             while (rendering.get()) {
@@ -152,20 +247,51 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun launchGameProcess(sockPath: String) {
+        val dirPath = gameDirPath ?: GameScanner.fallbackDir(this)?.absolutePath
+        if (dirPath == null) {
+            appendGameLog("Oyun qovluğu seçilməyib — əsas ekrandan seçin.")
+            return
+        }
+        val extra = mapOf(
+            "BLD_GPU_SOCK" to sockPath,
+            "BLD_GRAPHICS_MODE" to graphicsMode,
+            "BLD_WIDTH" to surfaceView.width.coerceAtLeast(640).toString(),
+            "BLD_HEIGHT" to surfaceView.height.coerceAtLeast(360).toString()
+        )
+        gameExecutor.execute {
+            box64Runner.runGameTest(
+                gameDir = File(dirPath),
+                extraEnvOverrides = extra,
+                log = { msg -> appendGameLog(msg) },
+                onDone = { appendGameLog("Oyun prosesi sonlandı.") }
+            )
+        }
+    }
+
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        // Növbəti addımda (3B-2B) resize hadisəsi GPU körpüsünə ötürüləcək
+        appendGameLog("Surface ölçüsü: ${width}x${height}")
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        stopRenderThread()
+        stopAll()
     }
 
     override fun onDestroy() {
-        stopRenderThread()
+        stopAll()
+        synchronized(logLock) {
+            try {
+                logWriter?.close()
+            } catch (_: Throwable) {
+            }
+            logWriter = null
+        }
+        gameExecutor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun stopRenderThread() {
+    private fun stopAll() {
+        box64Runner.stop { msg -> appendGameLog(msg) }
         rendering.set(false)
         try {
             renderThread?.join(1000)
@@ -177,5 +303,6 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
     companion object {
         const val EXTRA_GRAPHICS_MODE = "graphics_mode"
         const val EXTRA_GAME_DIR = "game_dir"
+        const val EXTRA_AUTO_LOG = "auto_log"
     }
 }

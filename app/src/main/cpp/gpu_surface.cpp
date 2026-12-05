@@ -3,20 +3,44 @@
 #include <android/native_window_jni.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #define GLOGI(...) __android_log_print(ANDROID_LOG_INFO, "BLGpuSurface", __VA_ARGS__)
 #define GLOGE(...) __android_log_print(ANDROID_LOG_ERROR, "BLGpuSurface", __VA_ARGS__)
 
 namespace {
+
+const char* kVertShader = R"(#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+out vec2 vUv;
+void main() {
+    vUv = aUv;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+)";
+
+const char* kFragShader = R"(#version 300 es
+precision mediump float;
+in vec2 vUv;
+uniform sampler2D uTex;
+out vec4 fragColor;
+void main() {
+    fragColor = texture(uTex, vUv);
+}
+)";
 
 struct GpuState {
     std::mutex mu;
@@ -24,20 +48,135 @@ struct GpuState {
     EGLDisplay display = EGL_NO_DISPLAY;
     EGLSurface surface = EGL_NO_SURFACE;
     EGLContext context = EGL_NO_CONTEXT;
+    GLuint program = 0;
+    GLuint tex = 0;
+    GLuint vao = 0;
+    GLuint vbo = 0;
     int width = 0;
     int height = 0;
     int ipcSockFd = -1;
     std::string ipcSockPath;
     uint64_t frameCount = 0;
     bool ready = false;
+
+    std::atomic<bool> ipcRunning{false};
+    std::thread ipcThread;
+
+    std::mutex frameMu;
+    std::vector<uint8_t> pendingPixels;
+    uint32_t pendingW = 0;
+    uint32_t pendingH = 0;
+    bool hasFrame = false;
+    bool frameDirty = false;
 };
 
 GpuState g_gpu;
 
-void closeIpcSocketLocked() {
+GLuint compileShader(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+void initQuadResourcesLocked() {
+    GLuint vs = compileShader(GL_VERTEX_SHADER, kVertShader);
+    GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragShader);
+    if (!vs || !fs) return;
+    g_gpu.program = glCreateProgram();
+    glAttachShader(g_gpu.program, vs);
+    glAttachShader(g_gpu.program, fs);
+    glLinkProgram(g_gpu.program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    const float verts[] = {
+        -1.f, -1.f, 0.f, 1.f,
+         1.f, -1.f, 1.f, 1.f,
+        -1.f,  1.f, 0.f, 0.f,
+         1.f,  1.f, 1.f, 0.f,
+    };
+    glGenVertexArrays(1, &g_gpu.vao);
+    glBindVertexArray(g_gpu.vao);
+    glGenBuffers(1, &g_gpu.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, g_gpu.vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                          reinterpret_cast<void*>(2 * sizeof(float)));
+    glBindVertexArray(0);
+
+    glGenTextures(1, &g_gpu.tex);
+    glBindTexture(GL_TEXTURE_2D, g_gpu.tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+bool readExact(int fd, void* dst, size_t len) {
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t got = 0;
+    while (got < len && g_gpu.ipcRunning.load()) {
+        ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return got == len;
+}
+
+void ipcServerLoop(int listenFd) {
+    GLOGI("IPC frame receiver başladı");
+    while (g_gpu.ipcRunning.load()) {
+        pollfd pfd{};
+        pfd.fd = listenFd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, 200);
+        if (pr <= 0) continue;
+        int client = accept(listenFd, nullptr, nullptr);
+        if (client < 0) continue;
+        GLOGI("IPC müştəri qoşuldu");
+
+        while (g_gpu.ipcRunning.load()) {
+            uint32_t hdr[2] = {0, 0};
+            if (!readExact(client, hdr, sizeof(hdr))) break;
+            const uint32_t w = hdr[0];
+            const uint32_t h = hdr[1];
+            if (w == 0 || h == 0 || w > 4096 || h > 4096) break;
+            const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+            std::vector<uint8_t> buf(bytes);
+            if (!readExact(client, buf.data(), bytes)) break;
+            {
+                std::lock_guard<std::mutex> fl(g_gpu.frameMu);
+                g_gpu.pendingPixels.swap(buf);
+                g_gpu.pendingW = w;
+                g_gpu.pendingH = h;
+                g_gpu.hasFrame = true;
+                g_gpu.frameDirty = true;
+            }
+        }
+        close(client);
+    }
+    GLOGI("IPC frame receiver dayandı");
+}
+
+void stopIpcLocked() {
+    g_gpu.ipcRunning.store(false);
     if (g_gpu.ipcSockFd >= 0) {
+        shutdown(g_gpu.ipcSockFd, SHUT_RDWR);
         close(g_gpu.ipcSockFd);
         g_gpu.ipcSockFd = -1;
+    }
+    if (g_gpu.ipcThread.joinable()) {
+        g_gpu.ipcThread.join();
     }
     if (!g_gpu.ipcSockPath.empty()) {
         unlink(g_gpu.ipcSockPath.c_str());
@@ -47,7 +186,12 @@ void closeIpcSocketLocked() {
 
 void destroyEglLocked() {
     g_gpu.ready = false;
+    stopIpcLocked();
     if (g_gpu.display != EGL_NO_DISPLAY) {
+        if (g_gpu.tex) { glDeleteTextures(1, &g_gpu.tex); g_gpu.tex = 0; }
+        if (g_gpu.vbo) { glDeleteBuffers(1, &g_gpu.vbo); g_gpu.vbo = 0; }
+        if (g_gpu.vao) { glDeleteVertexArrays(1, &g_gpu.vao); g_gpu.vao = 0; }
+        if (g_gpu.program) { glDeleteProgram(g_gpu.program); g_gpu.program = 0; }
         eglMakeCurrent(g_gpu.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (g_gpu.context != EGL_NO_CONTEXT) {
             eglDestroyContext(g_gpu.display, g_gpu.context);
@@ -66,13 +210,18 @@ void destroyEglLocked() {
     }
     g_gpu.width = 0;
     g_gpu.height = 0;
-    closeIpcSocketLocked();
+    {
+        std::lock_guard<std::mutex> fl(g_gpu.frameMu);
+        g_gpu.pendingPixels.clear();
+        g_gpu.hasFrame = false;
+        g_gpu.frameDirty = false;
+    }
 }
 
 bool bindIpcSocketLocked(const std::string& path) {
-    closeIpcSocketLocked();
+    stopIpcLocked();
     if (path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) return false;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     unlink(path.c_str());
     sockaddr_un addr{};
@@ -84,6 +233,8 @@ bool bindIpcSocketLocked(const std::string& path) {
     }
     g_gpu.ipcSockFd = fd;
     g_gpu.ipcSockPath = path;
+    g_gpu.ipcRunning.store(true);
+    g_gpu.ipcThread = std::thread(ipcServerLoop, fd);
     return true;
 }
 
@@ -96,9 +247,7 @@ Java_com_kaitrexx_brutallegend_NativeBridge_initGpuSurface(
     destroyEglLocked();
 
     ANativeWindow* win = ANativeWindow_fromSurface(env, jsurface);
-    if (!win) {
-        return env->NewStringUTF("ERR: ANativeWindow_fromSurface uğursuz oldu");
-    }
+    if (!win) return env->NewStringUTF("ERR: ANativeWindow_fromSurface uğursuz oldu");
 
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, nullptr, nullptr)) {
@@ -156,6 +305,7 @@ Java_com_kaitrexx_brutallegend_NativeBridge_initGpuSurface(
     g_gpu.context = ctx;
     eglQuerySurface(dpy, surf, EGL_WIDTH, &g_gpu.width);
     eglQuerySurface(dpy, surf, EGL_HEIGHT, &g_gpu.height);
+    initQuadResourcesLocked();
     g_gpu.frameCount = 0;
     g_gpu.ready = true;
 
@@ -164,16 +314,11 @@ Java_com_kaitrexx_brutallegend_NativeBridge_initGpuSurface(
     if (sp) env->ReleaseStringUTFChars(jsockPath, sp);
     const bool sockOk = bindIpcSocketLocked(sockStr);
 
-    const char* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
     const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
-    const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
-
     std::string info = std::string("OK|") +
                        (renderer ? renderer : "?") + " | " +
-                       (version ? version : "?") + " | " +
                        std::to_string(g_gpu.width) + "x" + std::to_string(g_gpu.height) +
-                       " | IPC:" + (sockOk ? "HAZIR" : "YOX") +
-                       " (" + (vendor ? vendor : "?") + ")";
+                       " | IPC:" + (sockOk ? "HAZIR" : "YOX");
     GLOGI("GPU Surface hazır: %s", info.c_str());
     return env->NewStringUTF(info.c_str());
 }
@@ -184,12 +329,39 @@ Java_com_kaitrexx_brutallegend_NativeBridge_renderGpuFrame(JNIEnv* /*env*/, jobj
     if (!g_gpu.ready || g_gpu.display == EGL_NO_DISPLAY) return JNI_FALSE;
 
     g_gpu.frameCount++;
-    const float t = static_cast<float>(g_gpu.frameCount) * 0.025f;
-    const float pulse = 0.06f + 0.04f * sinf(t);
-
     glViewport(0, 0, g_gpu.width, g_gpu.height);
-    glClearColor(0.05f + pulse, 0.03f, 0.09f + pulse * 0.6f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+
+    bool drawTex = false;
+    {
+        std::lock_guard<std::mutex> fl(g_gpu.frameMu);
+        if (g_gpu.hasFrame && g_gpu.tex && g_gpu.program) {
+            if (g_gpu.frameDirty && !g_gpu.pendingPixels.empty()) {
+                glBindTexture(GL_TEXTURE_2D, g_gpu.tex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+                             static_cast<GLsizei>(g_gpu.pendingW),
+                             static_cast<GLsizei>(g_gpu.pendingH),
+                             0, GL_RGBA, GL_UNSIGNED_BYTE, g_gpu.pendingPixels.data());
+                g_gpu.frameDirty = false;
+            }
+            drawTex = true;
+        }
+    }
+
+    if (drawTex) {
+        glClearColor(0.f, 0.f, 0.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(g_gpu.program);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, g_gpu.tex);
+        glBindVertexArray(g_gpu.vao);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindVertexArray(0);
+    } else {
+        const float t = static_cast<float>(g_gpu.frameCount) * 0.025f;
+        const float pulse = 0.05f + 0.03f * sinf(t);
+        glClearColor(0.05f + pulse, 0.03f, 0.09f + pulse * 0.6f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
 
     return eglSwapBuffers(g_gpu.display, g_gpu.surface) ? JNI_TRUE : JNI_FALSE;
 }

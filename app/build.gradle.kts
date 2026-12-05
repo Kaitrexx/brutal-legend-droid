@@ -12,8 +12,8 @@ android {
         applicationId = "com.kaitrexx.brutallegend"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
-        versionName = "0.4.0"
+        versionCode = 12
+        versionName = "0.4.1"
 
         ndk {
             abiFilters += "arm64-v8a"

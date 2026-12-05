@@ -64,7 +64,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.titleText.text = getString(R.string.app_name)
         box64Runner = Box64Runner(this)
-        log("${getString(R.string.app_name)} v${versionName()} - Mərhələ 3B-2A")
+        log("${getString(R.string.app_name)} v${versionName()} - Mərhələ 3B-2B")
 
         startNativeLogPipe()
         restoreGraphicsMode()
@@ -78,10 +78,16 @@ class MainActivity : AppCompatActivity() {
         binding.pickFolderButton.setOnClickListener { treePicker.launch(null) }
         binding.grantAccessButton.setOnClickListener { requestAllFilesAccess() }
         binding.rescanButton.setOnClickListener { scanGame() }
+        binding.logOnLaunchCheck.isChecked = prefs.logOnGameLaunch
+        binding.logOnLaunchCheck.setOnCheckedChangeListener { _, isChecked ->
+            prefs.logOnGameLaunch = isChecked
+            log("Oyuna girəndə avtomatik log: ${if (isChecked) "AÇIQ" else "BAĞLI"}")
+        }
         binding.openGameScreenButton.setOnClickListener {
             val intent = Intent(this, GameActivity::class.java).apply {
                 putExtra(GameActivity.EXTRA_GRAPHICS_MODE, selectedModeLabel())
                 putExtra(GameActivity.EXTRA_GAME_DIR, prefs.posixPath)
+                putExtra(GameActivity.EXTRA_AUTO_LOG, prefs.logOnGameLaunch)
             }
             startActivity(intent)
         }
