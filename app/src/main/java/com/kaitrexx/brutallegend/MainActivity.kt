@@ -357,7 +357,12 @@ class MainActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- console
 
     private fun saveLog() {
-        val dir = getExternalFilesDir("logs")
+        val gamePosix = prefs.posixPath
+        val dir = if (gamePosix != null && File(gamePosix).isDirectory) {
+            File(gamePosix, "log")
+        } else {
+            getExternalFilesDir("logs")
+        }
         if (dir == null) {
             log("Log qovluğu əlçatan deyil.")
             return

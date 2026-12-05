@@ -6,7 +6,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.atomic.AtomicReference
 
-/** Box64 (ARM64 + BOX32) prosesini Android ucun patch olunmus glibc loader ile icra edir. */
+/** Box64 (ARM64 + BOX32) prosesini Android üçün patch olunmuş glibc loader ilə icra edir. */
 class Box64Runner(private val ctx: Context) {
 
     private val currentProcess = AtomicReference<Process?>(null)
@@ -44,6 +44,20 @@ class Box64Runner(private val ctx: Context) {
         log("[runtime] $assetSubdir çıxarıldı: $count fayl -> ${targetDir.absolutePath}")
     }
 
+    private fun stageExecutable(src: File, dst: File, log: (String) -> Unit): Boolean {
+        dst.parentFile?.mkdirs()
+        val needCopy = !dst.exists() || dst.length() != src.length()
+        if (needCopy) {
+            log("[stage] Kopyalanır (+x): ${src.name} (${src.length() / (1024 * 1024)} MB) -> ${dst.absolutePath}")
+            src.inputStream().use { input ->
+                dst.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
+            }
+        }
+        dst.setReadable(true, false)
+        dst.setExecutable(true, false)
+        return dst.canExecute()
+    }
+
     fun prepareRuntime(log: (String) -> Unit): Triple<File, File, File>? {
         val nativeDir = File(ctx.applicationInfo.nativeLibraryDir)
         val ldSo = File(nativeDir, "libld_glibc.so")
@@ -72,17 +86,30 @@ class Box64Runner(private val ctx: Context) {
     }
 
     fun runGameTest(gameDir: File, log: (String) -> Unit, onDone: () -> Unit) {
-        val binary = File(gameDir, GameScanner.BINARY_NAME)
-        if (!binary.exists()) {
-            log("[box64] XƏTA: ${binary.absolutePath} tapılmadı.")
+        val srcBinary = File(gameDir, GameScanner.BINARY_NAME)
+        if (!srcBinary.exists()) {
+            log("[box64] XƏTA: ${srcBinary.absolutePath} tapılmadı.")
             onDone()
             return
         }
 
-        val gameLibDir = File(gameDir, "lib")
-        if (gameLibDir.isDirectory) {
-            val libs = gameLibDir.list()?.sorted() ?: emptyList()
-            log("[game/lib] (${libs.size} fayl): ${libs.joinToString(", ")}")
+        // /sdcard (FUSE) noexec olduğu üçün yalnız 31 MB-lıq binary və lib/*.so fayllarını filesDir/bin-ə köçürüb +x veririk
+        val binDir = File(ctx.filesDir, "bin").apply { mkdirs() }
+        val stagedBin = File(binDir, GameScanner.BINARY_NAME)
+        if (!stageExecutable(srcBinary, stagedBin, log)) {
+            log("[box64] XƏTA: ${stagedBin.absolutePath} icra icazəsi (+x) ala bilmədi.")
+            onDone()
+            return
+        }
+
+        val stagedLibDir = File(binDir, "lib").apply { mkdirs() }
+        val srcLibDir = File(gameDir, "lib")
+        if (srcLibDir.isDirectory) {
+            val libs = srcLibDir.listFiles()?.filter { it.isFile }?.sortedBy { it.name } ?: emptyList()
+            log("[game/lib] (${libs.size} fayl): ${libs.joinToString(", ") { it.name }}")
+            for (lib in libs) {
+                stageExecutable(lib, File(stagedLibDir, lib.name), log)
+            }
         } else {
             log("[game/lib] qovluğu tapılmadı.")
         }
@@ -99,7 +126,7 @@ class Box64Runner(private val ctx: Context) {
             "BOX64_SHOWBT" to "1",
             "BOX64_DYNAREC" to "1",
             "BOX64_BOX32" to "1",
-            "BOX64_LD_LIBRARY_PATH" to "${gameLibDir.absolutePath}:${x86Dir.absolutePath}",
+            "BOX64_LD_LIBRARY_PATH" to "${stagedLibDir.absolutePath}:${x86Dir.absolutePath}",
             "SDL_AUDIODRIVER" to "dummy",
             "SDL_VIDEODRIVER" to "dummy"
         )
@@ -107,7 +134,7 @@ class Box64Runner(private val ctx: Context) {
         runCommand(
             workDir = gameDir,
             extraEnv = env,
-            box64Args = listOf(binary.absolutePath),
+            box64Args = listOf(stagedBin.absolutePath),
             log = log,
             onDone = onDone
         )
