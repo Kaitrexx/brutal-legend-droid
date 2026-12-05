@@ -37,6 +37,8 @@ if "BLD_HINT_INIT_CONTEXT" not in src:
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <pthread.h>
+#include <time.h>
 
 #define BLD_HINT_INIT_CONTEXT 0xB1D00001u
 #define BLD_HINT_SWAP_BUFFERS 0xB1D00002u
@@ -80,6 +82,24 @@ static int bld_sock_fd = -1;
 static uint8_t* bld_frame_buf = NULL;
 static size_t bld_frame_cap = 0;
 static int bld_frames_sent = 0;
+volatile unsigned long bld_cnt_clear = 0;
+volatile unsigned long bld_cnt_draw = 0;
+volatile unsigned long bld_cnt_shader = 0;
+volatile unsigned long bld_cnt_tex = 0;
+static int bld_stat_started = 0;
+
+static void* bld_stat_thread(void* arg) {
+    (void)arg;
+    time_t t0 = time(NULL);
+    while (1) {
+        sleep(5);
+        int dt = (int)(time(NULL) - t0);
+        fprintf(stderr, "[bld-stat] +%ds | clear=%lu draw=%lu shader=%lu tex=%lu swap=%d\n",
+                dt, bld_cnt_clear, bld_cnt_draw, bld_cnt_shader, bld_cnt_tex, bld_frames_sent);
+        fflush(stderr);
+    }
+    return NULL;
+}
 
 /* Low-32-bit string pool for Box32: libGL.so.1 .bss is mapped < 4GB, with low-mmap fallback */
 #define BLD_STR_POOL_SIZE (256 * 1024)
@@ -253,6 +273,13 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         initialize_gl4es();
         bld_egl_ready = 1;
         bld_egl_in_progress = 0;
+        if (!bld_stat_started) {
+            bld_stat_started = 1;
+            pthread_t th;
+            if (pthread_create(&th, NULL, bld_stat_thread, NULL) == 0) {
+                pthread_detach(th);
+            }
+        }
         return;
     }
 
@@ -442,6 +469,33 @@ for cpath in sorted(glob.glob(os.path.join(glx_dir, "*.c"))):
         with open(cpath, "w", encoding="utf-8", newline="\n") as f:
             f.write(cs)
 print(f"Total GLX string functions wrapped: {glx_wrapped}")
+
+# Instrument GL activity counters for 5-second [bld-stat] heartbeat
+stat_hooks = {
+    "gl4es_glClear": "bld_cnt_clear",
+    "gl4es_glDrawElements": "bld_cnt_draw",
+    "gl4es_glDrawArrays": "bld_cnt_draw",
+    "gl4es_glCompileShader": "bld_cnt_shader",
+    "gl4es_glTexImage2D": "bld_cnt_tex",
+}
+hooked = set()
+for cpath in sorted(glob.glob(os.path.join(gl_dir, "*.c"))):
+    with open(cpath, "r", encoding="utf-8", errors="ignore") as f:
+        cs = f.read()
+    changed = False
+    for fn, var in stat_hooks.items():
+        if fn in hooked:
+            continue
+        m = re.search(r'(void\s+(?:APIENTRY_GL4ES\s+)?' + re.escape(fn) + r'\s*\([^)]*\)\s*\{)', cs)
+        if m and var not in cs[m.start():m.end()+80]:
+            cs = cs[:m.start()] + f"extern volatile unsigned long {var};\n" + m.group(1) + f"\n    {var}++;\n" + cs[m.end():]
+            hooked.add(fn)
+            changed = True
+            print(f"Hooked {fn} -> {var} in {os.path.basename(cpath)}")
+    if changed:
+        with open(cpath, "w", encoding="utf-8", newline="\n") as f:
+            f.write(cs)
+print(f"Total stat hooks installed: {len(hooked)}")
 PYEOF
 
 mkdir -p "$WORK_DIR/gl4es-build"
