@@ -77,22 +77,6 @@ class Box64Runner(private val ctx: Context) {
         }
 
         val glibcDir = File(ctx.filesDir, "glibc")
-        // Buddha.bin.x86 /proc/self/exe qovluğundan data fayllarını axtardığı üçün
-        // oyun qovluğundakı bütün top-level fayl/qovluqları bin/ içinə symlink edirik (0 bayt)
-        var linked = 0
-        gameDir.listFiles()?.forEach { item ->
-            if (item.name == GameScanner.BINARY_NAME || item.name == "lib" || item.name == "log") return@forEach
-            val link = File(binDir, item.name)
-            try {
-                if (link.exists() || isSymlink(link)) link.delete()
-                Os.symlink(item.absolutePath, link.absolutePath)
-                linked++
-            } catch (t: Throwable) {
-                log("[stage] symlink xətası (${item.name}): ${t.message}")
-            }
-        }
-        log("[stage] $linked oyun fayl/qovluğu bin/ içinə symlink edildi.")
-
         val x86Dir = File(ctx.filesDir, "x86lib")
         val glDir = File(ctx.filesDir, "gllibs")
         extractAssetsOnce("glibc", glibcDir, log)
@@ -119,7 +103,6 @@ class Box64Runner(private val ctx: Context) {
             return
         }
 
-        // /sdcard (FUSE) noexec olduğu üçün yalnız 31 MB-lıq binary və lib/*.so fayllarını filesDir/bin-ə köçürüb +x veririk
         val binDir = File(ctx.filesDir, "bin").apply { mkdirs() }
         val stagedBin = File(binDir, GameScanner.BINARY_NAME)
         if (!stageExecutable(srcBinary, stagedBin, log)) {
@@ -139,6 +122,22 @@ class Box64Runner(private val ctx: Context) {
         } else {
             log("[game/lib] qovluğu tapılmadı.")
         }
+
+        // Buddha.bin.x86 /proc/self/exe qovluğundan data fayllarını axtardığı üçün
+        // oyun qovluğundakı bütün top-level fayl/qovluqları bin/ içinə symlink edirik (0 bayt)
+        var linked = 0
+        gameDir.listFiles()?.forEach { item ->
+            if (item.name == GameScanner.BINARY_NAME || item.name == "lib" || item.name == "log") return@forEach
+            val link = File(binDir, item.name)
+            try {
+                if (link.exists() || isSymlink(link)) link.delete()
+                Os.symlink(item.absolutePath, link.absolutePath)
+                linked++
+            } catch (t: Throwable) {
+                log("[stage] symlink xətası (${item.name}): ${t.message}")
+            }
+        }
+        log("[stage] $linked oyun fayl/qovluğu bin/ içinə symlink edildi.")
 
         val x86Dir = File(ctx.filesDir, "x86lib")
         val homeDir = File(ctx.filesDir, "home").apply { mkdirs() }
