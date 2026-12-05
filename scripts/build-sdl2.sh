@@ -12,7 +12,7 @@ if [ ! -d "$WORK_DIR/SDL/.git" ]; then
   git clone --depth 1 --branch release-2.30.10 https://github.com/libsdl-org/SDL.git "$WORK_DIR/SDL"
 fi
 
-# Patch SDL_offscreenopengles.c to stream RGBA frames over BLD_GPU_SOCK on every SwapWindow
+# Patch SDL_offscreenopengles.c cleanly: headers/helper at top, call inside SwapWindow
 python3 - "$WORK_DIR/SDL/src/video/offscreen/SDL_offscreenopengles.c" << 'PYEOF'
 import sys
 path = sys.argv[1]
@@ -34,10 +34,16 @@ static uint8_t* bld_frame_buf = NULL;
 static size_t bld_frame_cap = 0;
 
 static void bld_send_frame(SDL_VideoDevice* _this, SDL_Window* window) {
-    const char* sock_path = getenv("BLD_GPU_SOCK");
+    const char* sock_path;
+    int w, h;
+    size_t bytes, sent;
+    uint32_t hdr[2];
+    static bld_glReadPixels_fn pReadPixels = NULL;
+
+    sock_path = getenv("BLD_GPU_SOCK");
     if (!sock_path || !sock_path[0]) return;
-    int w = window->w;
-    int h = window->h;
+    w = window->w;
+    h = window->h;
     if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return;
 
     if (bld_sock_fd < 0) {
@@ -56,13 +62,12 @@ static void bld_send_frame(SDL_VideoDevice* _this, SDL_Window* window) {
     }
     if (bld_sock_fd < 0) return;
 
-    static bld_glReadPixels_fn pReadPixels = NULL;
     if (!pReadPixels) {
         pReadPixels = (bld_glReadPixels_fn)SDL_GL_GetProcAddress("glReadPixels");
     }
     if (!pReadPixels) return;
 
-    size_t bytes = (size_t)w * (size_t)h * 4u;
+    bytes = (size_t)w * (size_t)h * 4u;
     if (bytes > bld_frame_cap) {
         free(bld_frame_buf);
         bld_frame_buf = (uint8_t*)malloc(bytes);
@@ -70,14 +75,14 @@ static void bld_send_frame(SDL_VideoDevice* _this, SDL_Window* window) {
     }
     if (!bld_frame_buf) return;
 
-    /* GL_RGBA = 0x1908, GL_UNSIGNED_BYTE = 0x1401 */
     pReadPixels(0, 0, w, h, 0x1908u, 0x1401u, bld_frame_buf);
 
-    uint32_t hdr[2] = { (uint32_t)w, (uint32_t)h };
+    hdr[0] = (uint32_t)w;
+    hdr[1] = (uint32_t)h;
     if (send(bld_sock_fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(hdr)) {
         close(bld_sock_fd); bld_sock_fd = -1; return;
     }
-    size_t sent = 0;
+    sent = 0;
     while (sent < bytes) {
         ssize_t n = send(bld_sock_fd, bld_frame_buf + sent, bytes - sent, MSG_NOSIGNAL);
         if (n <= 0) { close(bld_sock_fd); bld_sock_fd = -1; return; }
@@ -85,12 +90,17 @@ static void bld_send_frame(SDL_VideoDevice* _this, SDL_Window* window) {
     }
 }
 """
-    target = "OFFSCREEN_GLES_SwapWindow(_THIS, SDL_Window *window)\n{"
-    assert target in src, "OFFSCREEN_GLES_SwapWindow not found!"
-    src = src.replace(target, hook + "\n" + target + "\n    bld_send_frame(_this, window);", 1)
+    inc = '#include "SDL_offscreenopengles.h"'
+    assert inc in src, "header include not found!"
+    src = src.replace(inc, inc + "\n" + hook, 1)
+
+    swap_call = "return SDL_EGL_SwapBuffers(_this, offscreen_wind->egl_surface);"
+    assert swap_call in src, "SDL_EGL_SwapBuffers call not found!"
+    src = src.replace(swap_call, "bld_send_frame(_this, window);\n    " + swap_call, 1)
+
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(src)
-    print("Patched SDL_offscreenopengles.c successfully")
+    print("Patched SDL_offscreenopengles.c cleanly!")
 PYEOF
 
 mkdir -p "$WORK_DIR/build"
