@@ -20,7 +20,7 @@ with open(path, "r", encoding="utf-8") as f:
     src = f.read()
 
 if "BLD_GPU_SOCK" not in src:
-    hook = r'''
+    hook = """
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -84,15 +84,11 @@ static void bld_send_frame(SDL_VideoDevice* _this, SDL_Window* window) {
         sent += (size_t)n;
     }
 }
-'''
-    target = "OFFSCREEN_GLES_SwapWindow(_THIS, SDL_Window *window)
-{"
+"""
+    target = "OFFSCREEN_GLES_SwapWindow(_THIS, SDL_Window *window)\n{"
     assert target in src, "OFFSCREEN_GLES_SwapWindow not found!"
-    src = src.replace(target, hook + "
-" + target + "
-    bld_send_frame(_this, window);", 1)
-    with open(path, "w", encoding="utf-8", newline="
-") as f:
+    src = src.replace(target, hook + "\n" + target + "\n    bld_send_frame(_this, window);", 1)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(src)
     print("Patched SDL_offscreenopengles.c successfully")
 PYEOF
@@ -100,7 +96,6 @@ PYEOF
 mkdir -p "$WORK_DIR/build"
 cd "$WORK_DIR/build"
 
-# 32-bit x86 (i686) so Box32 runs it with 100% SDL2 symbols (including SDL_CreateCond)
 cmake "$WORK_DIR/SDL" \
   -DCMAKE_SYSTEM_NAME=Linux \
   -DCMAKE_SYSTEM_PROCESSOR=i686 \
