@@ -222,8 +222,34 @@ wsrc = re.sub(
     '/* BLD: EGL surface managed in ARM64 libGL.so.1 */',
     wsrc,
 )
+# Grant SHOWN + INPUT_FOCUS + MOUSE_FOCUS so games waiting for window focus start rendering immediately
+wsrc = re.sub(
+    r'(\bwindow->driverdata\s*=\s*offscreen_window;)',
+    r'\1\n    window->flags |= SDL_WINDOW_SHOWN | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS;\n    SDL_SetKeyboardFocus(window);\n    SDL_SetMouseFocus(window);',
+    wsrc,
+    count=1,
+)
 with open(win_c, "w", encoding="utf-8", newline="\n") as f:
     f.write(wsrc)
+
+# 5. Instrument OFFSCREEN_PumpEvents so we can see if the game main loop is polling events
+ev_c = os.path.join(off_dir, "SDL_offscreenevents.c")
+if os.path.exists(ev_c):
+    with open(ev_c, "r", encoding="utf-8") as f:
+        esrc = f.read()
+    m = re.search(r'(void\s+OFFSCREEN_PumpEvents\s*\([^)]*\)\s*\{)', esrc)
+    if m and "bld_pump_cnt" not in esrc:
+        inject = (
+            "\n    static unsigned long bld_pump_cnt = 0;\n"
+            "    bld_pump_cnt++;\n"
+            "    if (bld_pump_cnt == 1 || bld_pump_cnt == 10 || bld_pump_cnt == 100 || (bld_pump_cnt % 1000 == 0)) {\n"
+            '        fprintf(stderr, "[bld-sdl] PumpEvents #%lu\n", bld_pump_cnt);\n'
+            "        fflush(stderr);\n"
+            "    }\n"
+        )
+        esrc = "#include <stdio.h>\n" + esrc[:m.end()] + inject + esrc[m.end():]
+        with open(ev_c, "w", encoding="utf-8", newline="\n") as f:
+            f.write(esrc)
 
 print("Patched SDL2 offscreen backend to use Box32-wrapped libGL.so.1 cleanly!")
 PYEOF

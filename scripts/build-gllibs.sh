@@ -86,6 +86,7 @@ volatile unsigned long bld_cnt_clear = 0;
 volatile unsigned long bld_cnt_draw = 0;
 volatile unsigned long bld_cnt_shader = 0;
 volatile unsigned long bld_cnt_tex = 0;
+volatile unsigned long bld_cnt_link = 0;
 static int bld_stat_started = 0;
 
 static void* bld_stat_thread(void* arg) {
@@ -94,8 +95,8 @@ static void* bld_stat_thread(void* arg) {
     while (1) {
         sleep(5);
         int dt = (int)(time(NULL) - t0);
-        fprintf(stderr, "[bld-stat] +%ds | clear=%lu draw=%lu shader=%lu tex=%lu swap=%d\n",
-                dt, bld_cnt_clear, bld_cnt_draw, bld_cnt_shader, bld_cnt_tex, bld_frames_sent);
+        fprintf(stderr, "[bld-stat] +%ds | clear=%lu draw=%lu shader=%lu link=%lu tex=%lu swap=%d\n",
+                dt, bld_cnt_clear, bld_cnt_draw, bld_cnt_shader, bld_cnt_link, bld_cnt_tex, bld_frames_sent);
         fflush(stderr);
     }
     return NULL;
@@ -475,7 +476,9 @@ stat_hooks = {
     "gl4es_glClear": "bld_cnt_clear",
     "gl4es_glDrawElements": "bld_cnt_draw",
     "gl4es_glDrawArrays": "bld_cnt_draw",
+    "gl4es_glDrawRangeElements": "bld_cnt_draw",
     "gl4es_glCompileShader": "bld_cnt_shader",
+    "gl4es_glLinkProgram": "bld_cnt_link",
     "gl4es_glTexImage2D": "bld_cnt_tex",
 }
 hooked = set()
