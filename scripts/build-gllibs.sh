@@ -25,6 +25,7 @@ cmake "$WORK_DIR/gl4es" \
   -DNOEGL=ON \
   -DNO_INIT_CONSTRUCTOR=ON \
   -DGLX_STUBS=ON \
+  -DCMAKE_C_FLAGS="-Wno-int-conversion -Wno-return-mismatch -Wno-incompatible-pointer-types" \
   -DCMAKE_BUILD_TYPE=Release
 
 make -j"$(nproc)"
