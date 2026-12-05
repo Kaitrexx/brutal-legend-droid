@@ -11,3 +11,5 @@ app/src/main/assets/glibc/
 app/src/main/assets/x86lib/
 .gllibs-build/
 app/src/main/assets/gllibs/
+.sdl2-build/
+app/src/main/assets/sdl2/

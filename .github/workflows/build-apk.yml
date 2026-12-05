@@ -33,8 +33,15 @@ jobs:
           path: app/src/main/assets/gllibs
           key: gllibs-arm64-${{ hashFiles('scripts/build-gllibs.sh', 'scripts/glu_shim.c') }}
 
+      - name: Cache Native SDL2 (ARM64)
+        id: sdl2-cache
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/sdl2
+          key: sdl2-arm64-${{ hashFiles('scripts/build-sdl2.sh') }}
+
       - name: Install ARM64 cross-compiler
-        if: steps.box64-cache.outputs.cache-hit != 'true' || steps.gllibs-cache.outputs.cache-hit != 'true'
+        if: steps.box64-cache.outputs.cache-hit != 'true' || steps.gllibs-cache.outputs.cache-hit != 'true' || steps.sdl2-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross cmake python3
@@ -50,6 +57,12 @@ jobs:
         run: |
           chmod +x scripts/build-gllibs.sh
           ./scripts/build-gllibs.sh
+
+      - name: Build Native ARM64 SDL2 (libSDL2-2.0.so.0)
+        if: steps.sdl2-cache.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-sdl2.sh
+          ./scripts/build-sdl2.sh
 
       - name: Cache Gradle
         uses: actions/cache@v4
