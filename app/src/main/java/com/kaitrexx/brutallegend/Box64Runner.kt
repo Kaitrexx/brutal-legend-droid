@@ -6,7 +6,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.atomic.AtomicReference
 
-/** Box64 (ARM64 + BOX32) prosesini daxili glibc loader vasitəsilə icra edir. */
+/** Box64 (ARM64 + BOX32) prosesini Android ucun patch olunmus glibc loader ile icra edir. */
 class Box64Runner(private val ctx: Context) {
 
     private val currentProcess = AtomicReference<Process?>(null)
@@ -26,8 +26,9 @@ class Box64Runner(private val ctx: Context) {
     }
 
     private fun extractAssetsOnce(assetSubdir: String, targetDir: File, log: (String) -> Unit) {
-        val marker = File(targetDir, ".extracted_v3")
+        val marker = File(targetDir, ".extracted_v4")
         if (marker.exists()) return
+        if (targetDir.exists()) targetDir.deleteRecursively()
         targetDir.mkdirs()
         val list = ctx.assets.list(assetSubdir) ?: emptyArray()
         var count = 0
@@ -148,6 +149,7 @@ class Box64Runner(private val ctx: Context) {
             val env = pb.environment()
             env.remove("LD_PRELOAD")
             env.remove("LD_LIBRARY_PATH")
+            env["GLIBC_TUNABLES"] = "glibc.pthread.rseq=0"
             env.putAll(extraEnv)
 
             val process = pb.start()
