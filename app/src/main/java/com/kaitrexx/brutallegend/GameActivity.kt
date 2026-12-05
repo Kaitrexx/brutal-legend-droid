@@ -56,8 +56,6 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         gameDirPath = intent.getStringExtra(EXTRA_GAME_DIR)
         autoLogEnabled = intent.getBooleanExtra(EXTRA_AUTO_LOG, true)
 
-        openAutoLogFile()
-
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
@@ -135,6 +133,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         setContentView(root)
         enableImmersiveMode()
+        openAutoLogFile()
         appendGameLog("GameActivity açıldı (rejim=$graphicsMode, autoLog=$autoLogEnabled)")
     }
 
@@ -171,7 +170,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
         runOnUiThread {
-            if (isFinishing) return@runOnUiThread
+            if (isFinishing || !::logOverlayText.isInitialized) return@runOnUiThread
             logOverlayText.append("$line\n")
             if (logOverlayText.length() > 40_000) {
                 logOverlayText.text = logOverlayText.text.takeLast(30_000)
