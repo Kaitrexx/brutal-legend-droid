@@ -52,7 +52,7 @@ class Box64Runner(private val ctx: Context) {
     }
 
     private fun extractAssetsOnce(assetSubdir: String, targetDir: File, log: (String) -> Unit) {
-        val marker = File(targetDir, ".extracted_v7")
+        val marker = File(targetDir, ".extracted_v8")
         if (marker.exists()) return
         if (targetDir.exists()) targetDir.deleteRecursively()
         targetDir.mkdirs()
@@ -182,6 +182,7 @@ class Box64Runner(private val ctx: Context) {
             "SDL_VIDEODRIVER" to "offscreen",
             "EGL_PLATFORM" to "surfaceless",
             "GALLIUM_DRIVER" to "softpipe",
+            "LIBGL_ALWAYS_SOFTWARE" to "1",
             "LIBGL_DRIVERS_PATH" to File(mesaDir, "dri").absolutePath,
             "MESA_GL_VERSION_OVERRIDE" to "3.3COMPAT",
             "MESA_GLSL_VERSION_OVERRIDE" to "330"
