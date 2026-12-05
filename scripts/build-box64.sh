@@ -27,7 +27,6 @@ cmake "$WORK_DIR/box64" \
   -DBOX32_BINFMT=OFF \
   -DBAD_SIGNAL=ON \
   -DNOLOADADDR=OFF \
-  -DWINLATOR_GLIBC=ON \
   -DCMAKE_BUILD_TYPE=Release
 
 make -j"$(nproc)"
