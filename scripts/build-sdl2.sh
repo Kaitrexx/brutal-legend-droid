@@ -12,95 +12,196 @@ if [ ! -d "$WORK_DIR/SDL/.git" ]; then
   git clone --depth 1 --branch release-2.30.10 https://github.com/libsdl-org/SDL.git "$WORK_DIR/SDL"
 fi
 
-# Patch SDL_offscreenopengles.c cleanly: headers/helper at top, call inside SwapWindow
-python3 - "$WORK_DIR/SDL/src/video/offscreen/SDL_offscreenopengles.c" << 'PYEOF'
-import sys
-path = sys.argv[1]
-with open(path, "r", encoding="utf-8") as f:
-    src = f.read()
+# Patch SDL2 offscreen backend to route ALL OpenGL calls through Box32-wrapped libGL.so.1
+# (avoiding 32-bit dlopen("libEGL.so.1") / dlopen("libGLESv2.so.2") which Box32 does not wrap).
+python3 - "$WORK_DIR/SDL/src/video/offscreen" << 'PYEOF'
+import os, re, sys
 
-if "BLD_GPU_SOCK" not in src:
-    hook = """
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
+off_dir = sys.argv[1]
+
+# 1. Replace SDL_offscreenopengles.c with libGL.so.1 bridge
+gles_c = os.path.join(off_dir, "SDL_offscreenopengles.c")
+with open(gles_c, "w", encoding="utf-8", newline="\n") as f:
+    f.write(r'''#include "../../SDL_internal.h"
+
+#if SDL_VIDEO_DRIVER_OFFSCREEN && SDL_VIDEO_OPENGL_EGL
+
+#include "SDL_offscreenopengles.h"
+#include "SDL_offscreenvideo.h"
+#include "SDL_offscreenwindow.h"
+#include <dlfcn.h>
 #include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 
-typedef void (*bld_glReadPixels_fn)(int, int, int, int, unsigned int, unsigned int, void*);
-static int bld_sock_fd = -1;
-static uint8_t* bld_frame_buf = NULL;
-static size_t bld_frame_cap = 0;
+#define BLD_HINT_INIT_CONTEXT 0xB1D00001u
+#define BLD_HINT_SWAP_BUFFERS 0xB1D00002u
 
-static void bld_send_frame(SDL_VideoDevice* _this, SDL_Window* window) {
-    const char* sock_path;
-    int w, h;
-    size_t bytes, sent;
-    uint32_t hdr[2];
-    static bld_glReadPixels_fn pReadPixels = NULL;
+typedef void (*bld_glHint_fn)(unsigned int, unsigned int);
+typedef void* (*bld_glXGetProcAddress_fn)(const unsigned char*);
 
-    sock_path = getenv("BLD_GPU_SOCK");
-    if (!sock_path || !sock_path[0]) return;
-    w = window->w;
-    h = window->h;
-    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return;
+static void* bld_gl_handle = NULL;
+static bld_glHint_fn bld_glHint = NULL;
+static bld_glXGetProcAddress_fn bld_glXGetProc = NULL;
+static int bld_swap_interval = 0;
 
-    if (bld_sock_fd < 0) {
-        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd >= 0) {
-            struct sockaddr_un addr;
-            memset(&addr, 0, sizeof(addr));
-            addr.sun_family = AF_UNIX;
-            strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
-            if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
-                bld_sock_fd = fd;
-            } else {
-                close(fd);
-            }
+int OFFSCREEN_GLES_LoadLibrary(_THIS, const char *path)
+{
+    (void)_this;
+    (void)path;
+    if (!bld_gl_handle) {
+        bld_gl_handle = dlopen("libGL.so.1", RTLD_LAZY | RTLD_GLOBAL);
+        if (!bld_gl_handle) {
+            return SDL_SetError("BLD: dlopen(libGL.so.1) failed: %s", dlerror());
+        }
+        bld_glHint = (bld_glHint_fn)dlsym(bld_gl_handle, "glHint");
+        bld_glXGetProc = (bld_glXGetProcAddress_fn)dlsym(bld_gl_handle, "glXGetProcAddress");
+        if (!bld_glXGetProc) {
+            bld_glXGetProc = (bld_glXGetProcAddress_fn)dlsym(bld_gl_handle, "glXGetProcAddressARB");
         }
     }
-    if (bld_sock_fd < 0) return;
-
-    if (!pReadPixels) {
-        pReadPixels = (bld_glReadPixels_fn)SDL_GL_GetProcAddress("glReadPixels");
-    }
-    if (!pReadPixels) return;
-
-    bytes = (size_t)w * (size_t)h * 4u;
-    if (bytes > bld_frame_cap) {
-        free(bld_frame_buf);
-        bld_frame_buf = (uint8_t*)malloc(bytes);
-        bld_frame_cap = bld_frame_buf ? bytes : 0;
-    }
-    if (!bld_frame_buf) return;
-
-    pReadPixels(0, 0, w, h, 0x1908u, 0x1401u, bld_frame_buf);
-
-    hdr[0] = (uint32_t)w;
-    hdr[1] = (uint32_t)h;
-    if (send(bld_sock_fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(hdr)) {
-        close(bld_sock_fd); bld_sock_fd = -1; return;
-    }
-    sent = 0;
-    while (sent < bytes) {
-        ssize_t n = send(bld_sock_fd, bld_frame_buf + sent, bytes - sent, MSG_NOSIGNAL);
-        if (n <= 0) { close(bld_sock_fd); bld_sock_fd = -1; return; }
-        sent += (size_t)n;
-    }
+    return 0;
 }
+
+void *OFFSCREEN_GLES_GetProcAddress(_THIS, const char *proc)
+{
+    void *sym = NULL;
+    (void)_this;
+    if (!proc) {
+        return NULL;
+    }
+    if (!bld_gl_handle) {
+        OFFSCREEN_GLES_LoadLibrary(_this, NULL);
+    }
+    if (bld_glXGetProc) {
+        sym = bld_glXGetProc((const unsigned char*)proc);
+    }
+    if (!sym && bld_gl_handle) {
+        sym = dlsym(bld_gl_handle, proc);
+    }
+    return sym;
+}
+
+void OFFSCREEN_GLES_UnloadLibrary(_THIS)
+{
+    (void)_this;
+}
+
+SDL_GLContext OFFSCREEN_GLES_CreateContext(_THIS, SDL_Window *window)
+{
+    unsigned int w = 1280u, h = 720u;
+    if (!bld_gl_handle && OFFSCREEN_GLES_LoadLibrary(_this, NULL) < 0) {
+        return NULL;
+    }
+    if (window && window->w > 0 && window->h > 0) {
+        w = (unsigned int)window->w;
+        h = (unsigned int)window->h;
+    }
+    if (bld_glHint) {
+        bld_glHint(BLD_HINT_INIT_CONTEXT, ((w & 0xFFFFu) << 16) | (h & 0xFFFFu));
+    }
+    return (SDL_GLContext)(uintptr_t)1;
+}
+
+int OFFSCREEN_GLES_MakeCurrent(_THIS, SDL_Window *window, SDL_GLContext context)
+{
+    (void)_this;
+    if (context && bld_glHint) {
+        unsigned int w = (window && window->w > 0) ? (unsigned int)window->w : 1280u;
+        unsigned int h = (window && window->h > 0) ? (unsigned int)window->h : 720u;
+        bld_glHint(BLD_HINT_INIT_CONTEXT, ((w & 0xFFFFu) << 16) | (h & 0xFFFFu));
+    }
+    return 0;
+}
+
+int OFFSCREEN_GLES_SwapWindow(_THIS, SDL_Window *window)
+{
+    (void)_this;
+    (void)window;
+    if (bld_glHint) {
+        bld_glHint(BLD_HINT_SWAP_BUFFERS, 0u);
+    }
+    return 0;
+}
+
+void OFFSCREEN_GLES_DeleteContext(_THIS, SDL_GLContext context)
+{
+    (void)_this;
+    (void)context;
+}
+
+int OFFSCREEN_GLES_SetSwapInterval(_THIS, int interval)
+{
+    (void)_this;
+    bld_swap_interval = interval;
+    return 0;
+}
+
+int OFFSCREEN_GLES_GetSwapInterval(_THIS)
+{
+    (void)_this;
+    return bld_swap_interval;
+}
+
+#endif /* SDL_VIDEO_DRIVER_OFFSCREEN && SDL_VIDEO_OPENGL_EGL */
+''')
+
+# 2. Update SDL_offscreenopengles.h so all 9 OFFSCREEN_GLES_* functions are declared
+gles_h = os.path.join(off_dir, "SDL_offscreenopengles.h")
+with open(gles_h, "r", encoding="utf-8") as f:
+    hsrc = f.read()
+
+decls = """
+extern void *OFFSCREEN_GLES_GetProcAddress(_THIS, const char *proc);
+extern void OFFSCREEN_GLES_UnloadLibrary(_THIS);
+extern void OFFSCREEN_GLES_DeleteContext(_THIS, SDL_GLContext context);
+extern int OFFSCREEN_GLES_SetSwapInterval(_THIS, int interval);
+extern int OFFSCREEN_GLES_GetSwapInterval(_THIS);
 """
-    inc = '#include "SDL_offscreenopengles.h"'
-    assert inc in src, "header include not found!"
-    src = src.replace(inc, inc + "\n" + hook, 1)
+if "OFFSCREEN_GLES_GetProcAddress" not in hsrc:
+    hsrc = re.sub(r'#define\s+OFFSCREEN_GLES_GetProcAddress\b.*', '', hsrc)
+    hsrc = re.sub(r'#define\s+OFFSCREEN_GLES_UnloadLibrary\b.*', '', hsrc)
+    hsrc = re.sub(r'#define\s+OFFSCREEN_GLES_DeleteContext\b.*', '', hsrc)
+    hsrc = re.sub(r'#define\s+OFFSCREEN_GLES_SetSwapInterval\b.*', '', hsrc)
+    hsrc = re.sub(r'#define\s+OFFSCREEN_GLES_GetSwapInterval\b.*', '', hsrc)
+    anchor = "OFFSCREEN_GLES_SwapWindow"
+    idx = hsrc.find(anchor)
+    assert idx != -1, "OFFSCREEN_GLES_SwapWindow not found in header!"
+    nl = hsrc.find("\n", idx)
+    hsrc = hsrc[:nl+1] + decls + hsrc[nl+1:]
+    with open(gles_h, "w", encoding="utf-8", newline="\n") as f:
+        f.write(hsrc)
 
-    swap_call = "return SDL_EGL_SwapBuffers(_this, offscreen_wind->egl_surface);"
-    assert swap_call in src, "SDL_EGL_SwapBuffers call not found!"
-    src = src.replace(swap_call, "bld_send_frame(_this, window);\n    " + swap_call, 1)
+# 3. Update SDL_offscreenvideo.c so device->GL_* never points directly to SDL_EGL_*
+vid_c = os.path.join(off_dir, "SDL_offscreenvideo.c")
+with open(vid_c, "r", encoding="utf-8") as f:
+    vsrc = f.read()
 
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(src)
-    print("Patched SDL_offscreenopengles.c cleanly!")
+vsrc = vsrc.replace("SDL_EGL_GetProcAddress", "OFFSCREEN_GLES_GetProcAddress")
+vsrc = vsrc.replace("SDL_EGL_UnloadLibrary", "OFFSCREEN_GLES_UnloadLibrary")
+vsrc = vsrc.replace("SDL_EGL_DeleteContext", "OFFSCREEN_GLES_DeleteContext")
+vsrc = vsrc.replace("SDL_EGL_SetSwapInterval", "OFFSCREEN_GLES_SetSwapInterval")
+vsrc = vsrc.replace("SDL_EGL_GetSwapInterval", "OFFSCREEN_GLES_GetSwapInterval")
+with open(vid_c, "w", encoding="utf-8", newline="\n") as f:
+    f.write(vsrc)
+
+# 4. Update SDL_offscreenwindow.c to skip SDL_EGL_CreateOffscreenSurface / DestroySurface
+win_c = os.path.join(off_dir, "SDL_offscreenwindow.c")
+with open(win_c, "r", encoding="utf-8") as f:
+    wsrc = f.read()
+
+wsrc = re.sub(
+    r'offscreen_window->egl_surface\s*=\s*SDL_EGL_CreateOffscreenSurface\([^;]*\);',
+    'offscreen_window->egl_surface = (EGLSurface)(uintptr_t)1;',
+    wsrc,
+)
+wsrc = re.sub(
+    r'SDL_EGL_DestroySurface\([^;]*\);',
+    '/* BLD: EGL surface managed in ARM64 libGL.so.1 */',
+    wsrc,
+)
+with open(win_c, "w", encoding="utf-8", newline="\n") as f:
+    f.write(wsrc)
+
+print("Patched SDL2 offscreen backend to use Box32-wrapped libGL.so.1 cleanly!")
 PYEOF
 
 mkdir -p "$WORK_DIR/build"

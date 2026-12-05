@@ -52,7 +52,7 @@ class Box64Runner(private val ctx: Context) {
     }
 
     private fun extractAssetsOnce(assetSubdir: String, targetDir: File, log: (String) -> Unit) {
-        val marker = File(targetDir, ".extracted_v8")
+        val marker = File(targetDir, ".extracted_v9")
         if (marker.exists()) return
         if (targetDir.exists()) targetDir.deleteRecursively()
         targetDir.mkdirs()
