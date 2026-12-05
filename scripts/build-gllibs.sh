@@ -30,7 +30,7 @@ cmake "$WORK_DIR/gl4es" \
 
 make -j"$(nproc)"
 
-GL_SO="$(find "$WORK_DIR/gl4es-build" -name 'libGL.so*' -type f | head -n 1)"
+GL_SO="$(find "$WORK_DIR" -name 'libGL.so.1' | head -n 1)"
 if [ -z "$GL_SO" ]; then
   echo "XETA: gl4es libGL.so tapilmadi!" >&2
   exit 1
