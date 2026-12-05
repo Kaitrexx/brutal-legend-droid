@@ -119,8 +119,7 @@ int OFFSCREEN_GLES_MakeCurrent(_THIS, SDL_Window *window, SDL_GLContext context)
 {
     (void)_this;
     if (bld_mc_logs < 8) {
-        fprintf(stderr, "[bld-sdl] MakeCurrent(ctx=%p, win=%p)
-", context, (void*)window);
+        fprintf(stderr, "[bld-sdl] MakeCurrent(ctx=%p, win=%p)\n", context, (void*)window);
         fflush(stderr);
         bld_mc_logs++;
     }

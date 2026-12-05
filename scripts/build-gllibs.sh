@@ -274,8 +274,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
 
     if (bld_eglMakeCurrent && bld_egl_dpy && bld_egl_surf && bld_egl_ctx) {
         if (!bld_eglMakeCurrent(bld_egl_dpy, bld_egl_surf, bld_egl_surf, bld_egl_ctx)) {
-            fprintf(stderr, "[bld-egl] re-bind eglMakeCurrent FAILED!
-");
+            fprintf(stderr, "[bld-egl] re-bind eglMakeCurrent FAILED!\n");
             fflush(stderr);
         }
     }
