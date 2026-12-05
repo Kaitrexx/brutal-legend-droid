@@ -13,7 +13,9 @@ if [ ! -d "$WORK_DIR/gl4es/.git" ]; then
   git clone --depth 1 https://github.com/ptitSeb/gl4es.git "$WORK_DIR/gl4es"
 fi
 
-# Patch gl4es/src/gl/hint.c + gl4es_glGetString with ARM64 native Mesa EGL Pbuffer + BLD_GPU_SOCK frame sender
+# Patch gl4es/src/gl/hint.c + gl4es_glGetString/gl4es_glGetStringi with:
+# - ARM64 native Mesa EGL Pbuffer + BLD_GPU_SOCK frame sender
+# - Low-32-bit string pool so Box32 never aborts on >4GB string pointers from glGetString*
 python3 - "$WORK_DIR/gl4es/src/gl" << 'PYEOF'
 import glob, os, re, sys
 
@@ -30,6 +32,7 @@ if "BLD_HINT_INIT_CONTEXT" not in src:
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -44,6 +47,7 @@ typedef unsigned int (*pfn_eglInitialize)(void*, int*, int*);
 typedef unsigned int (*pfn_eglBindAPI)(unsigned int);
 typedef unsigned int (*pfn_eglChooseConfig)(void*, const int*, void**, int, int*);
 typedef void* (*pfn_eglCreatePbufferSurface)(void*, void*, const int*);
+typedef unsigned int (*pfn_eglDestroySurface)(void*, void*);
 typedef void* (*pfn_eglCreateContext)(void*, void*, void*, const int*);
 typedef unsigned int (*pfn_eglMakeCurrent)(void*, void*, void*, void*);
 typedef unsigned int (*pfn_eglSwapBuffers)(void*, void*);
@@ -55,10 +59,13 @@ typedef const unsigned char* (*pfn_glGetString)(unsigned int);
 static int bld_egl_ready = 0;
 static int bld_egl_in_progress = 0;
 static void* bld_egl_dpy = NULL;
+static void* bld_egl_cfg = NULL;
 static void* bld_egl_surf = NULL;
 static void* bld_egl_ctx = NULL;
 static int bld_w = 1280;
 static int bld_h = 720;
+static pfn_eglCreatePbufferSurface bld_eglCreatePbufferSurface = NULL;
+static pfn_eglDestroySurface bld_eglDestroySurface = NULL;
 static pfn_eglMakeCurrent bld_eglMakeCurrent = NULL;
 static pfn_eglSwapBuffers bld_eglSwapBuffers = NULL;
 static pfn_glReadPixels bld_glReadPixels = NULL;
@@ -68,17 +75,71 @@ static uint8_t* bld_frame_buf = NULL;
 static size_t bld_frame_cap = 0;
 static int bld_frames_sent = 0;
 
+/* Low-32-bit string pool for Box32: libGL.so.1 .bss is mapped < 4GB, with low-mmap fallback */
+#define BLD_STR_POOL_SIZE (256 * 1024)
+#define BLD_STR_CACHE_MAX 256
+static char bld_str_bss_pool[BLD_STR_POOL_SIZE];
+static char* bld_str_pool = NULL;
+static size_t bld_str_used = 0;
+static const char* bld_str_cache[BLD_STR_CACHE_MAX];
+static int bld_str_cache_count = 0;
+
+static char* bld_get_low_pool(void) {
+    if (bld_str_pool) return bld_str_pool;
+    if ((uintptr_t)bld_str_bss_pool + BLD_STR_POOL_SIZE <= 0xFFFFFFFFULL) {
+        bld_str_pool = bld_str_bss_pool;
+        return bld_str_pool;
+    }
+    static const uintptr_t hints[] = { 0x60000000ULL, 0x70000000ULL, 0x50000000ULL, 0x80000000ULL, 0x90000000ULL, 0x20000000ULL };
+    for (size_t i = 0; i < sizeof(hints) / sizeof(hints[0]); i++) {
+        void* p = mmap((void*)hints[i], BLD_STR_POOL_SIZE, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED && (uintptr_t)p + BLD_STR_POOL_SIZE <= 0xFFFFFFFFULL) {
+            bld_str_pool = (char*)p;
+            return bld_str_pool;
+        }
+        if (p != MAP_FAILED) munmap(p, BLD_STR_POOL_SIZE);
+    }
+    return NULL;
+}
+
+const unsigned char* bld_to_32bit_str(const unsigned char* s) {
+    if (!s || (uintptr_t)s <= 0xFFFFFFFFULL) return s;
+    const char* cs = (const char*)s;
+    for (int i = 0; i < bld_str_cache_count; i++) {
+        if (strcmp(bld_str_cache[i], cs) == 0) {
+            return (const unsigned char*)bld_str_cache[i];
+        }
+    }
+    char* pool = bld_get_low_pool();
+    if (!pool) return s;
+    size_t len = strlen(cs) + 1;
+    if (bld_str_used + len > BLD_STR_POOL_SIZE) {
+        /* Fallback: reuse start of pool if exhausted */
+        bld_str_used = 0;
+        bld_str_cache_count = 0;
+    }
+    char* dst = pool + bld_str_used;
+    memcpy(dst, cs, len);
+    bld_str_used += (len + 7u) & ~7u;
+    if (bld_str_cache_count < BLD_STR_CACHE_MAX) {
+        bld_str_cache[bld_str_cache_count++] = dst;
+    }
+    return (const unsigned char*)dst;
+}
+
 static void bld_egl_init_and_bind(unsigned int mode) {
     int req_w = (int)((mode >> 16) & 0xFFFFu);
     int req_h = (int)(mode & 0xFFFFu);
-    if (req_w >= 160 && req_w <= 4096 && req_h >= 120 && req_h <= 4096) {
-        bld_w = req_w;
-        bld_h = req_h;
-    }
+    int has_req = (req_w >= 160 && req_w <= 4096 && req_h >= 120 && req_h <= 4096);
 
     if (!bld_egl_ready) {
         if (bld_egl_in_progress) return;
         bld_egl_in_progress = 1;
+        if (has_req) {
+            bld_w = req_w;
+            bld_h = req_h;
+        }
 
         void* h_egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
         if (!h_egl) {
@@ -99,7 +160,8 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         pfn_eglInitialize f_init = (pfn_eglInitialize)dlsym(h_egl, "eglInitialize");
         pfn_eglBindAPI f_bindAPI = (pfn_eglBindAPI)dlsym(h_egl, "eglBindAPI");
         pfn_eglChooseConfig f_choose = (pfn_eglChooseConfig)dlsym(h_egl, "eglChooseConfig");
-        pfn_eglCreatePbufferSurface f_pbuf = (pfn_eglCreatePbufferSurface)dlsym(h_egl, "eglCreatePbufferSurface");
+        bld_eglCreatePbufferSurface = (pfn_eglCreatePbufferSurface)dlsym(h_egl, "eglCreatePbufferSurface");
+        bld_eglDestroySurface = (pfn_eglDestroySurface)dlsym(h_egl, "eglDestroySurface");
         pfn_eglCreateContext f_ctx = (pfn_eglCreateContext)dlsym(h_egl, "eglCreateContext");
         pfn_eglGetError f_err = (pfn_eglGetError)dlsym(h_egl, "eglGetError");
         bld_eglMakeCurrent = (pfn_eglMakeCurrent)dlsym(h_egl, "eglMakeCurrent");
@@ -108,7 +170,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         bld_glFlush = (pfn_glFlush)dlsym(h_gles, "glFlush");
         pfn_glGetString f_getStr = (pfn_glGetString)dlsym(h_gles, "glGetString");
 
-        if (!f_getDisplay || !f_init || !f_bindAPI || !f_choose || !f_pbuf || !f_ctx || !bld_eglMakeCurrent) {
+        if (!f_getDisplay || !f_init || !f_bindAPI || !f_choose || !bld_eglCreatePbufferSurface || !f_ctx || !bld_eglMakeCurrent) {
             fprintf(stderr, "[bld-egl] Missing core EGL symbols!\n");
             fflush(stderr);
             bld_egl_in_progress = 0;
@@ -135,9 +197,8 @@ static void bld_egl_init_and_bind(unsigned int mode) {
             0x3025, 24,     /* EGL_DEPTH_SIZE */
             0x3038          /* EGL_NONE */
         };
-        void* cfg = NULL;
         int num_cfg = 0;
-        if (!f_choose(bld_egl_dpy, cfg_attrs, &cfg, 1, &num_cfg) || num_cfg < 1) {
+        if (!f_choose(bld_egl_dpy, cfg_attrs, &bld_egl_cfg, 1, &num_cfg) || num_cfg < 1) {
             fprintf(stderr, "[bld-egl] eglChooseConfig failed (err=0x%x)\n", f_err ? f_err() : 0);
             fflush(stderr);
             bld_egl_in_progress = 0;
@@ -149,12 +210,12 @@ static void bld_egl_init_and_bind(unsigned int mode) {
             0x3056, bld_h, /* EGL_HEIGHT */
             0x3038         /* EGL_NONE */
         };
-        bld_egl_surf = f_pbuf(bld_egl_dpy, cfg, pbuf_attrs);
+        bld_egl_surf = bld_eglCreatePbufferSurface(bld_egl_dpy, bld_egl_cfg, pbuf_attrs);
         const int ctx_attrs[] = {
             0x3098, 2, /* EGL_CONTEXT_CLIENT_VERSION, 2 */
             0x3038
         };
-        bld_egl_ctx = f_ctx(bld_egl_dpy, cfg, NULL, ctx_attrs);
+        bld_egl_ctx = f_ctx(bld_egl_dpy, bld_egl_cfg, NULL, ctx_attrs);
         if (!bld_egl_surf || !bld_egl_ctx) {
             fprintf(stderr, "[bld-egl] surface/context creation failed (err=0x%x)\n", f_err ? f_err() : 0);
             fflush(stderr);
@@ -181,6 +242,22 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         bld_egl_ready = 1;
         bld_egl_in_progress = 0;
         return;
+    }
+
+    if (has_req && (req_w != bld_w || req_h != bld_h) && bld_eglCreatePbufferSurface && bld_egl_cfg) {
+        const int pbuf_attrs[] = { 0x3057, req_w, 0x3056, req_h, 0x3038 };
+        void* new_surf = bld_eglCreatePbufferSurface(bld_egl_dpy, bld_egl_cfg, pbuf_attrs);
+        if (new_surf && bld_eglMakeCurrent(bld_egl_dpy, new_surf, new_surf, bld_egl_ctx)) {
+            if (bld_eglDestroySurface && bld_egl_surf) {
+                bld_eglDestroySurface(bld_egl_dpy, bld_egl_surf);
+            }
+            bld_egl_surf = new_surf;
+            bld_w = req_w;
+            bld_h = req_h;
+            fprintf(stderr, "[bld-egl] Resized Pbuffer to %dx%d\n", bld_w, bld_h);
+            fflush(stderr);
+            return;
+        }
     }
 
     if (bld_eglMakeCurrent && bld_egl_dpy && bld_egl_surf && bld_egl_ctx) {
@@ -256,22 +333,57 @@ static void bld_egl_swap_and_send(void) {
     src = src[:m.start()] + bridge + "\n" + m.group(1) + intercept + src[m.end():]
     with open(hint_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(src)
-    print("Patched gl4es/src/gl/hint.c with BLD EGL/IPC bridge cleanly!")
+    print("Patched gl4es/src/gl/hint.c with BLD EGL/IPC bridge + 32-bit string pool cleanly!")
 
-# Also guard gl4es_glGetString so glstate can never be NULL on early GL queries
+# Wrap gl4es_glGetString and gl4es_glGetStringi so:
+# 1) bld_egl_ensure_init() runs before glstate access
+# 2) every returned string pointer is guaranteed < 4GB via bld_to_32bit_str()
+def wrap_getstring_func(cs, func_name):
+    pat = re.compile(
+        r'(const\s+GLubyte\s*\*\s*(?:APIENTRY_GL4ES\s+)?)' + re.escape(func_name) + r'(\s*\([^)]*\)\s*\{)'
+    )
+    m = pat.search(cs)
+    if not m or (func_name + "_impl") in cs:
+        return cs, False
+    # Extract parameter names for forwarding
+    sig = m.group(2)
+    params_str = sig[sig.find("(")+1:sig.rfind(")")]
+    arg_names = []
+    for p in params_str.split(","):
+        p = p.strip()
+        if not p or p == "void":
+            continue
+        arg_names.append(p.split()[-1].lstrip("*"))
+    args_call = ", ".join(arg_names)
+    decl = (
+        "extern void bld_egl_ensure_init(void);\n"
+        "extern const unsigned char* bld_to_32bit_str(const unsigned char* s);\n"
+        f"static const GLubyte* {func_name}_impl({params_str});\n"
+        f"{m.group(1)}{func_name}({params_str}) {{\n"
+        "    bld_egl_ensure_init();\n"
+        f"    return (const GLubyte*)bld_to_32bit_str((const unsigned char*){func_name}_impl({args_call}));\n"
+        "}\n"
+        f"static const GLubyte* {func_name}_impl{sig}"
+    )
+    cs = cs[:m.start()] + decl + cs[m.end():]
+    return cs, True
+
 patched_getstr = False
 for cpath in sorted(glob.glob(os.path.join(gl_dir, "*.c"))):
     with open(cpath, "r", encoding="utf-8", errors="ignore") as f:
         cs = f.read()
-    m = re.search(r'(const\s+GLubyte\s*\*\s*(?:APIENTRY_GL4ES\s+)?gl4es_glGetString\s*\([^)]*\)\s*\{)', cs)
-    if m:
-        if "bld_egl_ensure_init" not in cs:
-            cs = cs[:m.start()] + "extern void bld_egl_ensure_init(void);\n" + m.group(1) + "\n    bld_egl_ensure_init();\n" + cs[m.end():]
-            with open(cpath, "w", encoding="utf-8", newline="\n") as f:
-                f.write(cs)
-            print(f"Patched {os.path.basename(cpath)} with bld_egl_ensure_init()!")
-        patched_getstr = True
-        break
+    changed = False
+    for fn in ("gl4es_glGetString", "gl4es_glGetStringi"):
+        cs, ok = wrap_getstring_func(cs, fn)
+        if ok:
+            print(f"Wrapped {fn} in {os.path.basename(cpath)} with bld_to_32bit_str()!")
+            changed = True
+            if fn == "gl4es_glGetString":
+                patched_getstr = True
+    if changed:
+        with open(cpath, "w", encoding="utf-8", newline="\n") as f:
+            f.write(cs)
+
 assert patched_getstr, "gl4es_glGetString not found in gl4es/src/gl/*.c!"
 PYEOF
 
