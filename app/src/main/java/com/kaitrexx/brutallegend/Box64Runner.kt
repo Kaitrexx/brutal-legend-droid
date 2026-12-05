@@ -7,7 +7,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.atomic.AtomicReference
 
-/** Box64 (ARM64 + BOX32) prosesini Android üçün patch olunmuş glibc loader ilə icra edir. */
+/** Box64 (ARM64 + BOX32) prosesini glibc + Mesa + x86 SDL2 (BLD_GPU_SOCK) ilə icra edir. */
 class Box64Runner(private val ctx: Context) {
 
     private val currentProcess = AtomicReference<Process?>(null)
@@ -33,21 +33,30 @@ class Box64Runner(private val ctx: Context) {
         false
     }
 
+    private fun copyAssetRecursive(assetPath: String, target: File): Int {
+        val children = ctx.assets.list(assetPath) ?: emptyArray()
+        if (children.isNotEmpty()) {
+            target.mkdirs()
+            var total = 0
+            for (c in children) {
+                total += copyAssetRecursive("$assetPath/$c", File(target, c))
+            }
+            return total
+        }
+        target.parentFile?.mkdirs()
+        ctx.assets.open(assetPath).use { input ->
+            target.outputStream().use { output -> input.copyTo(output) }
+        }
+        target.setReadable(true, false)
+        return 1
+    }
+
     private fun extractAssetsOnce(assetSubdir: String, targetDir: File, log: (String) -> Unit) {
-        val marker = File(targetDir, ".extracted_v6")
+        val marker = File(targetDir, ".extracted_v7")
         if (marker.exists()) return
         if (targetDir.exists()) targetDir.deleteRecursively()
         targetDir.mkdirs()
-        val list = ctx.assets.list(assetSubdir) ?: emptyArray()
-        var count = 0
-        for (name in list) {
-            val outFile = File(targetDir, name)
-            ctx.assets.open("$assetSubdir/$name").use { input ->
-                outFile.outputStream().use { output -> input.copyTo(output) }
-            }
-            outFile.setReadable(true, false)
-            count++
-        }
+        val count = copyAssetRecursive(assetSubdir, targetDir)
         marker.writeText("ok")
         log("[runtime] $assetSubdir çıxarıldı: $count fayl -> ${targetDir.absolutePath}")
     }
@@ -80,10 +89,12 @@ class Box64Runner(private val ctx: Context) {
         val x86Dir = File(ctx.filesDir, "x86lib")
         val glDir = File(ctx.filesDir, "gllibs")
         val sdlDir = File(ctx.filesDir, "sdl2")
+        val mesaDir = File(ctx.filesDir, "mesa")
         extractAssetsOnce("glibc", glibcDir, log)
         extractAssetsOnce("x86lib", x86Dir, log)
         extractAssetsOnce("gllibs", glDir, log)
         extractAssetsOnce("sdl2", sdlDir, log)
+        extractAssetsOnce("mesa", mesaDir, log)
         return Triple(ldSo, box64, glibcDir)
     }
 
@@ -130,8 +141,6 @@ class Box64Runner(private val ctx: Context) {
             log("[game/lib] qovluğu tapılmadı.")
         }
 
-        // Buddha.bin.x86 /proc/self/exe qovluğundan data fayllarını axtardığı üçün
-        // oyun qovluğundakı bütün top-level fayl/qovluqları bin/ içinə symlink edirik (0 bayt)
         var linked = 0
         gameDir.listFiles()?.forEach { item ->
             if (item.name == GameScanner.BINARY_NAME || item.name == "lib" || item.name == "log") return@forEach
@@ -147,8 +156,16 @@ class Box64Runner(private val ctx: Context) {
         log("[stage] $linked oyun fayl/qovluğu bin/ içinə symlink edildi.")
 
         val x86Dir = File(ctx.filesDir, "x86lib")
+        val sdlDir = File(ctx.filesDir, "sdl2")
+        val mesaDir = File(ctx.filesDir, "mesa")
         val homeDir = File(ctx.filesDir, "home").apply { mkdirs() }
         val tmpDir = File(ctx.filesDir, "tmp").apply { mkdirs() }
+
+        // Öz 32-bit x86 SDL2 (offscreen + BLD_GPU_SOCK) faylımızı bin/lib-in içinə üstün qoyuruq
+        val customSdl = File(sdlDir, "libSDL2-2.0.so.0")
+        if (customSdl.exists()) {
+            stageExecutable(customSdl, File(stagedLibDir, "libSDL2-2.0.so.0"), log)
+        }
 
         val env = linkedMapOf(
             "HOME" to homeDir.absolutePath,
@@ -159,13 +176,16 @@ class Box64Runner(private val ctx: Context) {
             "BOX64_DYNAREC" to "1",
             "BOX64_BOX32" to "1",
             "BOX64_ALLOWMISSINGLIBS" to "1",
-            "BOX64_LD_LIBRARY_PATH" to "${stagedLibDir.absolutePath}:${x86Dir.absolutePath}",
+            "BOX64_EMULATED_LIBS" to "libSDL2-2.0.so.0",
+            "BOX64_LD_LIBRARY_PATH" to "${sdlDir.absolutePath}:${stagedLibDir.absolutePath}:${x86Dir.absolutePath}",
             "SDL_AUDIODRIVER" to "dummy",
-            "SDL_VIDEODRIVER" to "dummy",
-            "LIBGL_NOBANNER" to "0",
-            "LIBGL_LOGSHADERERROR" to "1"
+            "SDL_VIDEODRIVER" to "offscreen",
+            "EGL_PLATFORM" to "surfaceless",
+            "GALLIUM_DRIVER" to "softpipe",
+            "LIBGL_DRIVERS_PATH" to File(mesaDir, "dri").absolutePath,
+            "MESA_GL_VERSION_OVERRIDE" to "3.3COMPAT",
+            "MESA_GLSL_VERSION_OVERRIDE" to "330"
         )
-
         env.putAll(extraEnvOverrides)
 
         runCommand(
@@ -196,10 +216,12 @@ class Box64Runner(private val ctx: Context) {
         }
         val (ldSo, box64, glibcDir) = prep
 
+        val mesaDir = File(ctx.filesDir, "mesa")
+        val glDir = File(ctx.filesDir, "gllibs")
         val cmd = mutableListOf(
             ldSo.absolutePath,
             "--library-path",
-            "${glibcDir.absolutePath}:${File(ctx.filesDir, "gllibs").absolutePath}:${File(ctx.filesDir, "sdl2").absolutePath}",
+            "${glibcDir.absolutePath}:${mesaDir.absolutePath}:${glDir.absolutePath}",
             box64.absolutePath
         )
         cmd.addAll(box64Args)

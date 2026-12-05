@@ -33,18 +33,25 @@ jobs:
           path: app/src/main/assets/gllibs
           key: gllibs-arm64-${{ hashFiles('scripts/build-gllibs.sh', 'scripts/glu_shim.c') }}
 
-      - name: Cache Native SDL2 (ARM64)
+      - name: Cache x86 SDL2 (with BLD_GPU_SOCK bridge)
         id: sdl2-cache
         uses: actions/cache@v4
         with:
           path: app/src/main/assets/sdl2
-          key: sdl2-arm64-${{ hashFiles('scripts/build-sdl2.sh') }}
+          key: sdl2-i686-${{ hashFiles('scripts/build-sdl2.sh') }}
 
-      - name: Install ARM64 cross-compiler
-        if: steps.box64-cache.outputs.cache-hit != 'true' || steps.gllibs-cache.outputs.cache-hit != 'true' || steps.sdl2-cache.outputs.cache-hit != 'true'
+      - name: Cache Mesa (ARM64 EGL + OpenGL + VirGL/Softpipe)
+        id: mesa-cache
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/mesa
+          key: mesa-arm64-${{ hashFiles('scripts/build-mesa.sh') }}
+
+      - name: Install cross-compilers and Mesa build tools
+        if: steps.box64-cache.outputs.cache-hit != 'true' || steps.gllibs-cache.outputs.cache-hit != 'true' || steps.sdl2-cache.outputs.cache-hit != 'true' || steps.mesa-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross cmake python3
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross gcc-i686-linux-gnu libc6-dev-i386-cross cmake meson ninja-build bison flex python3 python3-mako python3-yaml
 
       - name: Build Box64 (ARM64 + BOX32) and stage glibc runtime
         if: steps.box64-cache.outputs.cache-hit != 'true'
@@ -58,11 +65,17 @@ jobs:
           chmod +x scripts/build-gllibs.sh
           ./scripts/build-gllibs.sh
 
-      - name: Build Native ARM64 SDL2 (libSDL2-2.0.so.0)
+      - name: Build 32-bit x86 SDL2 (libSDL2-2.0.so.0 + BLD_GPU_SOCK)
         if: steps.sdl2-cache.outputs.cache-hit != 'true'
         run: |
           chmod +x scripts/build-sdl2.sh
           ./scripts/build-sdl2.sh
+
+      - name: Build Lightweight ARM64 Mesa (EGL + OpenGL)
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-mesa.sh
+          ./scripts/build-mesa.sh
 
       - name: Cache Gradle
         uses: actions/cache@v4
