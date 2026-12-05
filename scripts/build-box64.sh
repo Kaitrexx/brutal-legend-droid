@@ -27,11 +27,14 @@ cmake "$WORK_DIR/box64" \
   -DBOX32_BINFMT=OFF \
   -DBAD_SIGNAL=ON \
   -DNOLOADADDR=ON \
+  -DWINLATOR_GLIBC=ON \
   -DCMAKE_BUILD_TYPE=Release
 
 make -j"$(nproc)"
 
 cp -f "$WORK_DIR/build/box64" "$JNI_DIR/libbox64.so"
+aarch64-linux-gnu-gcc -O2 -static "$ROOT_DIR/scripts/b32wrap.c" -o "$JNI_DIR/libb32wrap.so"
+aarch64-linux-gnu-strip "$JNI_DIR/libb32wrap.so" || true
 aarch64-linux-gnu-strip "$JNI_DIR/libbox64.so" || true
 
 # Android seccomp (SIGSYS / exit 159) problemini hell etmek ucun

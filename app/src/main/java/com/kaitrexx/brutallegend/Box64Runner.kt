@@ -159,11 +159,18 @@ class Box64Runner(private val ctx: Context) {
         }
         val (ldSo, box64, glibcDir) = prep
 
-        val cmd = mutableListOf(
-            ldSo.absolutePath,
-            "--library-path",
-            glibcDir.absolutePath,
-            box64.absolutePath
+        val b32wrap = File(ctx.applicationInfo.nativeLibraryDir, "libb32wrap.so")
+        val cmd = mutableListOf<String>()
+        if (b32wrap.exists()) {
+            cmd.add(b32wrap.absolutePath)
+        }
+        cmd.addAll(
+            listOf(
+                ldSo.absolutePath,
+                "--library-path",
+                glibcDir.absolutePath,
+                box64.absolutePath
+            )
         )
         cmd.addAll(box64Args)
 
