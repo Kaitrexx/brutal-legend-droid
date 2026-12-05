@@ -35,6 +35,7 @@ with open(gles_c, "w", encoding="utf-8", newline="\n") as f:
 
 #define BLD_HINT_INIT_CONTEXT 0xB1D00001u
 #define BLD_HINT_SWAP_BUFFERS 0xB1D00002u
+#define BLD_HINT_RELEASE_CONTEXT 0xB1D00003u
 
 typedef void (*bld_glHint_fn)(unsigned int, unsigned int);
 typedef void* (*bld_glXGetProcAddress_fn)(const unsigned char*);
@@ -113,13 +114,23 @@ SDL_GLContext OFFSCREEN_GLES_CreateContext(_THIS, SDL_Window *window)
     return (SDL_GLContext)(uintptr_t)1;
 }
 
+static int bld_mc_logs = 0;
 int OFFSCREEN_GLES_MakeCurrent(_THIS, SDL_Window *window, SDL_GLContext context)
 {
     (void)_this;
-    if (context && bld_glHint) {
+    if (bld_mc_logs < 8) {
+        fprintf(stderr, "[bld-sdl] MakeCurrent(ctx=%p, win=%p)
+", context, (void*)window);
+        fflush(stderr);
+        bld_mc_logs++;
+    }
+    if (!bld_glHint) return 0;
+    if (context) {
         unsigned int w = (window && window->w > 0) ? (unsigned int)window->w : 1280u;
         unsigned int h = (window && window->h > 0) ? (unsigned int)window->h : 720u;
         bld_glHint(BLD_HINT_INIT_CONTEXT, ((w & 0xFFFFu) << 16) | (h & 0xFFFFu));
+    } else {
+        bld_glHint(BLD_HINT_RELEASE_CONTEXT, 0u);
     }
     return 0;
 }

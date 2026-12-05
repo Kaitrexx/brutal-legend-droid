@@ -40,6 +40,7 @@ if "BLD_HINT_INIT_CONTEXT" not in src:
 
 #define BLD_HINT_INIT_CONTEXT 0xB1D00001u
 #define BLD_HINT_SWAP_BUFFERS 0xB1D00002u
+#define BLD_HINT_RELEASE_CONTEXT 0xB1D00003u
 
 extern void initialize_gl4es(void);
 extern void APIENTRY_GL4ES gl4es_glFlush(void);
@@ -243,8 +244,12 @@ static void bld_egl_init_and_bind(unsigned int mode) {
 
         setvbuf(stdout, NULL, _IONBF, 0);
         setenv("LIBGL_GLES", "libGLESv2.so.2", 0);
-        setenv("LIBGL_LOGSHADERERROR", "1", 0);
         setenv("LIBGL_EGL", "libEGL.so.1", 0);
+        setenv("LIBGL_ES", "2", 0);
+        setenv("LIBGL_GL", "21", 0);
+        setenv("LIBGL_NPOT", "2", 0);
+        setenv("LIBGL_FBO", "1", 0);
+        setenv("LIBGL_LOGSHADERERROR", "1", 0);
         initialize_gl4es();
         bld_egl_ready = 1;
         bld_egl_in_progress = 0;
@@ -268,7 +273,17 @@ static void bld_egl_init_and_bind(unsigned int mode) {
     }
 
     if (bld_eglMakeCurrent && bld_egl_dpy && bld_egl_surf && bld_egl_ctx) {
-        bld_eglMakeCurrent(bld_egl_dpy, bld_egl_surf, bld_egl_surf, bld_egl_ctx);
+        if (!bld_eglMakeCurrent(bld_egl_dpy, bld_egl_surf, bld_egl_surf, bld_egl_ctx)) {
+            fprintf(stderr, "[bld-egl] re-bind eglMakeCurrent FAILED!
+");
+            fflush(stderr);
+        }
+    }
+}
+
+static void bld_egl_release_ctx(void) {
+    if (bld_eglMakeCurrent && bld_egl_dpy) {
+        bld_eglMakeCurrent(bld_egl_dpy, NULL, NULL, NULL);
     }
 }
 
@@ -349,6 +364,7 @@ static void bld_egl_swap_and_send(void) {
     intercept = (
         "\n    if (pname == BLD_HINT_INIT_CONTEXT) { bld_egl_init_and_bind(mode); return; }\n"
         "    if (pname == BLD_HINT_SWAP_BUFFERS) { bld_egl_swap_and_send(); return; }\n"
+        "    if (pname == BLD_HINT_RELEASE_CONTEXT) { bld_egl_release_ctx(); return; }\n"
     )
     src = src[:m.start()] + bridge + "\n" + m.group(1) + intercept + src[m.end():]
     with open(hint_path, "w", encoding="utf-8", newline="\n") as f:
