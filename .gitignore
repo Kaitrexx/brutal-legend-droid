@@ -9,3 +9,5 @@ captures/
 app/src/main/jniLibs/
 app/src/main/assets/glibc/
 app/src/main/assets/x86lib/
+.gllibs-build/
+app/src/main/assets/gllibs/

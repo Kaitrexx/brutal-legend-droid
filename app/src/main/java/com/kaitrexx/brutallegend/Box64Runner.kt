@@ -26,7 +26,7 @@ class Box64Runner(private val ctx: Context) {
     }
 
     private fun extractAssetsOnce(assetSubdir: String, targetDir: File, log: (String) -> Unit) {
-        val marker = File(targetDir, ".extracted_v4")
+        val marker = File(targetDir, ".extracted_v5")
         if (marker.exists()) return
         if (targetDir.exists()) targetDir.deleteRecursively()
         targetDir.mkdirs()
@@ -70,8 +70,10 @@ class Box64Runner(private val ctx: Context) {
 
         val glibcDir = File(ctx.filesDir, "glibc")
         val x86Dir = File(ctx.filesDir, "x86lib")
+        val glDir = File(ctx.filesDir, "gllibs")
         extractAssetsOnce("glibc", glibcDir, log)
         extractAssetsOnce("x86lib", x86Dir, log)
+        extractAssetsOnce("gllibs", glDir, log)
         return Triple(ldSo, box64, glibcDir)
     }
 
@@ -129,7 +131,9 @@ class Box64Runner(private val ctx: Context) {
             "BOX64_ALLOWMISSINGLIBS" to "1",
             "BOX64_LD_LIBRARY_PATH" to "${stagedLibDir.absolutePath}:${x86Dir.absolutePath}",
             "SDL_AUDIODRIVER" to "dummy",
-            "SDL_VIDEODRIVER" to "dummy"
+            "SDL_VIDEODRIVER" to "dummy",
+            "LIBGL_NOBANNER" to "0",
+            "LIBGL_LOGSHADERERROR" to "1"
         )
 
         runCommand(
@@ -163,7 +167,7 @@ class Box64Runner(private val ctx: Context) {
         val cmd = mutableListOf(
             ldSo.absolutePath,
             "--library-path",
-            glibcDir.absolutePath,
+            "${glibcDir.absolutePath}:${File(ctx.filesDir, "gllibs").absolutePath}",
             box64.absolutePath
         )
         cmd.addAll(box64Args)

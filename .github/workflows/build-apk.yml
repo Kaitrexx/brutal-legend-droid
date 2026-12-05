@@ -26,8 +26,15 @@ jobs:
             app/src/main/assets/x86lib
           key: box64-arm64-box32-${{ hashFiles('scripts/build-box64.sh') }}
 
-      - name: Install ARM64 cross-compiler for Box64 (BOX32)
-        if: steps.box64-cache.outputs.cache-hit != 'true'
+      - name: Cache GL libs (GL4ES + GLU)
+        id: gllibs-cache
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/gllibs
+          key: gllibs-arm64-${{ hashFiles('scripts/build-gllibs.sh', 'scripts/glu_shim.c') }}
+
+      - name: Install ARM64 cross-compiler
+        if: steps.box64-cache.outputs.cache-hit != 'true' || steps.gllibs-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross cmake python3
@@ -37,6 +44,12 @@ jobs:
         run: |
           chmod +x scripts/build-box64.sh
           ./scripts/build-box64.sh
+
+      - name: Build GL4ES (libGL.so.1) and GLU (libGLU.so.1)
+        if: steps.gllibs-cache.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-gllibs.sh
+          ./scripts/build-gllibs.sh
 
       - name: Cache Gradle
         uses: actions/cache@v4
