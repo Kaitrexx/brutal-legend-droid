@@ -12,6 +12,10 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 
 typedef unsigned long snd_pcm_uframes_t;
 typedef long snd_pcm_sframes_t;
@@ -30,6 +34,10 @@ typedef struct {
     int logged_write;
     uint8_t* mmap_buf;
     size_t mmap_bytes;
+    int audio_fd;
+    int audio_tried;
+    int16_t* conv_buf;
+    size_t conv_cap;
 } bld_pcm_t;
 
 typedef struct {
@@ -148,6 +156,8 @@ int snd_pcm_open(bld_pcm_t** pcmp, const char* name, int stream, int mode) {
     p->periods = 4;
     p->buffer_size = 4096;
     p->state = 0;
+    p->audio_fd = -1;
+    p->audio_tried = 0;
     *pcmp = p;
     fprintf(stderr, "[bld-alsa] snd_pcm_open(%s) OK\n", name ? name : "default");
     fflush(stderr);
@@ -156,6 +166,8 @@ int snd_pcm_open(bld_pcm_t** pcmp, const char* name, int stream, int mode) {
 
 int snd_pcm_close(bld_pcm_t* pcm) {
     if (!pcm) return 0;
+    if (pcm->audio_fd >= 0) close(pcm->audio_fd);
+    free(pcm->conv_buf);
     free(pcm->mmap_buf);
     free(pcm);
     return 0;
@@ -272,8 +284,94 @@ int snd_pcm_wait(bld_pcm_t* pcm, int timeout) {
     return 1;
 }
 
+static int bld_send_all(int fd, const void* data, size_t len) {
+    const uint8_t* p = (const uint8_t*)data;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static void bld_audio_connect(bld_pcm_t* pcm) {
+    if (pcm->audio_fd >= 0 || pcm->audio_tried) return;
+    pcm->audio_tried = 1;
+    const char* port_str = getenv("BLD_AUDIO_PORT");
+    if (!port_str || !port_str[0]) return;
+    int port = atoi(port_str);
+    if (port <= 0 || port > 65535) return;
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return;
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return;
+    }
+    uint32_t hdr[2] = { pcm->rate ? pcm->rate : 48000u, pcm->channels ? pcm->channels : 2u };
+    if (bld_send_all(fd, hdr, sizeof(hdr)) != 0) {
+        close(fd);
+        return;
+    }
+    pcm->audio_fd = fd;
+    fprintf(stderr, "[bld-alsa] Android AudioTrack qoşuldu (127.0.0.1:%d, %u Hz, %u ch, fmt=%d)\n",
+            port, hdr[0], hdr[1], pcm->format);
+    fflush(stderr);
+}
+
+static void bld_audio_push(bld_pcm_t* pcm, const void* buffer, snd_pcm_uframes_t frames) {
+    if (!pcm || !buffer || frames == 0) return;
+    if (pcm->audio_fd < 0) bld_audio_connect(pcm);
+    if (pcm->audio_fd < 0) return;
+
+    unsigned int ch = pcm->channels ? pcm->channels : 2u;
+    size_t samples = (size_t)frames * (size_t)ch;
+    const void* out_ptr = buffer;
+    uint32_t out_bytes = (uint32_t)(samples * 2u);
+
+    if (pcm->format != 2) { /* Convert non-S16_LE (e.g., FLOAT_LE=14 or S32_LE=10) to S16_LE */
+        if (samples > pcm->conv_cap) {
+            int16_t* nb = (int16_t*)realloc(pcm->conv_buf, samples * sizeof(int16_t));
+            if (!nb) return;
+            pcm->conv_buf = nb;
+            pcm->conv_cap = samples;
+        }
+        if (pcm->format == 14) {
+            const float* fp = (const float*)buffer;
+            for (size_t i = 0; i < samples; i++) {
+                float v = fp[i];
+                if (v > 1.0f) v = 1.0f;
+                else if (v < -1.0f) v = -1.0f;
+                pcm->conv_buf[i] = (int16_t)(v * 32767.0f);
+            }
+        } else if (pcm->format == 10) {
+            const int32_t* ip = (const int32_t*)buffer;
+            for (size_t i = 0; i < samples; i++) {
+                pcm->conv_buf[i] = (int16_t)(ip[i] >> 16);
+            }
+        } else {
+            return;
+        }
+        out_ptr = pcm->conv_buf;
+    }
+
+    if (bld_send_all(pcm->audio_fd, &out_bytes, sizeof(out_bytes)) != 0 ||
+        bld_send_all(pcm->audio_fd, out_ptr, out_bytes) != 0) {
+        close(pcm->audio_fd);
+        pcm->audio_fd = -1;
+    }
+}
+
 snd_pcm_sframes_t snd_pcm_writei(bld_pcm_t* pcm, const void* buffer, snd_pcm_uframes_t size) {
-    (void)buffer;
     if (!pcm) return -EINVAL;
     if (pcm->state < 3) {
         pcm->state = 3;
@@ -282,17 +380,20 @@ snd_pcm_sframes_t snd_pcm_writei(bld_pcm_t* pcm, const void* buffer, snd_pcm_ufr
     }
     if (!pcm->logged_write) {
         pcm->logged_write = 1;
-        fprintf(stderr, "[bld-alsa] Audio clock running (%u Hz, %u ch, period=%lu, write=%lu)\n",
-                pcm->rate, pcm->channels, (unsigned long)pcm->period_size, (unsigned long)size);
+        fprintf(stderr, "[bld-alsa] Audio clock running (%u Hz, %u ch, fmt=%d, period=%lu, write=%lu)\n",
+                pcm->rate, pcm->channels, pcm->format, (unsigned long)pcm->period_size, (unsigned long)size);
         fflush(stderr);
     }
+    bld_audio_push(pcm, buffer, size);
     pcm->frames_written += size;
-    uint64_t played = played_frames(pcm);
-    if (pcm->frames_written > played + pcm->buffer_size) {
-        uint64_t excess = pcm->frames_written - (played + pcm->buffer_size);
-        uint64_t sleep_us = (excess * 1000000ULL) / (pcm->rate ? pcm->rate : 48000u);
-        if (sleep_us > 100000ULL) sleep_us = 100000ULL;
-        if (sleep_us > 0) usleep((useconds_t)sleep_us);
+    if (pcm->audio_fd < 0) {
+        uint64_t played = played_frames(pcm);
+        if (pcm->frames_written > played + pcm->buffer_size) {
+            uint64_t excess = pcm->frames_written - (played + pcm->buffer_size);
+            uint64_t sleep_us = (excess * 1000000ULL) / (pcm->rate ? pcm->rate : 48000u);
+            if (sleep_us > 100000ULL) sleep_us = 100000ULL;
+            if (sleep_us > 0) usleep((useconds_t)sleep_us);
+        }
     }
     return (snd_pcm_sframes_t)size;
 }
@@ -328,8 +429,12 @@ int snd_pcm_mmap_begin(bld_pcm_t* pcm, const snd_pcm_channel_area_t** areas,
 }
 
 snd_pcm_sframes_t snd_pcm_mmap_commit(bld_pcm_t* pcm, snd_pcm_uframes_t offset, snd_pcm_uframes_t frames) {
-    (void)offset;
-    return snd_pcm_writei(pcm, NULL, frames);
+    const void* ptr = NULL;
+    if (pcm && pcm->mmap_buf) {
+        size_t fb = (size_t)fmt_bytes(pcm->format) * (size_t)(pcm->channels ? pcm->channels : 2);
+        ptr = pcm->mmap_buf + (size_t)offset * fb;
+    }
+    return snd_pcm_writei(pcm, ptr, frames);
 }
 
 /* HW params */

@@ -39,6 +39,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var logOverlayText: TextView
     private lateinit var gamepadOverlay: FrameLayout
     private lateinit var box64Runner: Box64Runner
+    private val audioServer = AudioServer()
 
     private val gameExecutor = Executors.newSingleThreadExecutor()
     private val rendering = AtomicBoolean(false)
@@ -454,7 +455,8 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             appendGameLog("Oyun qovluğu seçilməyib — əsas ekrandan seçin.")
             return
         }
-        val extra = mapOf(
+        val audioPort = audioServer.start { msg -> appendGameLog(msg) }
+        val extra = mutableMapOf(
             "BLD_GPU_SOCK" to sockPath,
             "BLD_INPUT_SOCK" to inputSockPath,
             "BLD_READBACK_WIDTH" to "640",
@@ -462,6 +464,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             "BLD_WIDTH" to surfaceView.width.coerceAtLeast(640).toString(),
             "BLD_HEIGHT" to surfaceView.height.coerceAtLeast(360).toString()
         )
+        if (audioPort > 0) extra["BLD_AUDIO_PORT"] = audioPort.toString()
         gameExecutor.execute {
             box64Runner.runGameTest(
                 gameDir = File(dirPath),
@@ -495,6 +498,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun stopAll() {
         box64Runner.stop { msg -> appendGameLog(msg) }
+        audioServer.stop()
         rendering.set(false)
         try {
             renderThread?.join(1000)

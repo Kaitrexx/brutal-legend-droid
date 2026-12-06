@@ -151,6 +151,50 @@ if src != orig:
     print("Patched virglrenderer/meson.build: gbm_dep required=false")
 else:
     print("virglrenderer/meson.build already has optional gbm_dep")
+
+# Patch vrend_decode.c: do not abort command buffer / kill client on non-fatal GLES EINVAL (22)
+import os
+dec_path = os.path.join(os.path.dirname(p), "src", "vrend_decode.c")
+with open(dec_path, "r", encoding="utf-8") as f:
+    dsrc = f.read()
+
+m = re.search(r'(if\s*\(\s*ret\s*\)\s*\{[^{}]*failed to dispatch[^{}]*\})', dsrc, re.S)
+assert m, "failed to dispatch block not found in src/vrend_decode.c!"
+blk = m.group(1)
+if "BLD_NONFATAL_EINVAL" not in blk:
+    new_blk = re.sub(
+        r'return\s+ret\s*;',
+        'if (ret == EINVAL || ret == -EINVAL) { ret = 0; /* BLD_NONFATAL_EINVAL */ } else { return ret; }',
+        blk,
+    )
+    if new_blk == blk:
+        new_blk = re.sub(
+            r'break\s*;',
+            'if (ret == EINVAL || ret == -EINVAL) { ret = 0; /* BLD_NONFATAL_EINVAL */ } else { break; }',
+            blk,
+        )
+    assert new_blk != blk, "Could not patch return/break in failed to dispatch block!"
+    dsrc = dsrc[:m.start()] + new_blk + dsrc[m.end():]
+    with open(dec_path, "w", encoding="utf-8", newline="
+") as f:
+        f.write(dsrc)
+    print("Patched src/vrend_decode.c: non-fatal EINVAL on Mali GLES!")
+
+# Also ensure vtest_submit_cmd never kills client socket on EINVAL
+vtest_path = os.path.join(os.path.dirname(p), "vtest", "vtest_renderer.c")
+if os.path.exists(vtest_path):
+    with open(vtest_path, "r", encoding="utf-8") as f:
+        vsrc = f.read()
+    vsrc2 = re.sub(
+        r'return\s+virgl_renderer_submit_cmd\(([^;]+)\);',
+        r'{ int _r = virgl_renderer_submit_cmd(); return (_r == EINVAL || _r == -EINVAL) ? 0 : _r; }',
+        vsrc,
+    )
+    if vsrc2 != vsrc:
+        with open(vtest_path, "w", encoding="utf-8", newline="
+") as f:
+            f.write(vsrc2)
+        print("Patched vtest/vtest_renderer.c: non-fatal EINVAL in vtest_submit_cmd!")
 PYEOF
 
 meson setup "$WORK_DIR/virgl-build" "$WORK_DIR/virglrenderer" \
