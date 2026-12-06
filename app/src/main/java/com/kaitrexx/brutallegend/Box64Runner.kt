@@ -276,12 +276,14 @@ class Box64Runner(private val ctx: Context) {
             "EGL_PLATFORM" to "surfaceless",
             "GALLIUM_DRIVER" to (if (useVirgl) "virpipe" else "softpipe"),
             "LIBGL_ALWAYS_SOFTWARE" to "1",
-            "LIBGL_DRIVERS_PATH" to File(mesaDir, "dri").absolutePath,
-            "MESA_GL_VERSION_OVERRIDE" to "3.3COMPAT",
-            "MESA_GLSL_VERSION_OVERRIDE" to "330"
+            "LIBGL_DRIVERS_PATH" to File(mesaDir, "dri").absolutePath
         )
         if (useVirgl) {
             env["VTEST_SOCKET_NAME"] = virglSock.absolutePath
+            env["MESA_NO_ERROR"] = "1"
+        } else {
+            env["MESA_GL_VERSION_OVERRIDE"] = "3.3COMPAT"
+            env["MESA_GLSL_VERSION_OVERRIDE"] = "330"
         }
         env.putAll(extraEnvOverrides)
 
