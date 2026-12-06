@@ -230,6 +230,7 @@ if "BLD_AHB_ZERO_COPY" not in rsrc:
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <time.h>
 #include <epoxy/egl.h>
 
 #ifndef EGL_NATIVE_BUFFER_ANDROID
@@ -376,15 +377,31 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw);
 
+    GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    if (prev_scissor) glDisable(GL_SCISSOR_TEST);
+
     glBindFramebuffer(GL_READ_FRAMEBUFFER, bld_ahb_src_fbo);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src_tex, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bld_ahb_fbos[bld_ahb_cur]);
     glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 
+    if (prev_scissor) glEnable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw);
+
+    struct timespec _ts0, _ts1;
+    clock_gettime(CLOCK_MONOTONIC, &_ts0);
     glFinish();
+    clock_gettime(CLOCK_MONOTONIC, &_ts1);
+    double _fin_ms = ((double)(_ts1.tv_sec - _ts0.tv_sec) * 1000.0) + ((double)(_ts1.tv_nsec - _ts0.tv_nsec) / 1e6);
+    if (_fin_ms > 500.0) {
+        static int _slow_cnt = 0;
+        if (_slow_cnt++ < 15) {
+            fprintf(stderr, "[virgl-ahb] SLOW GPU FINISH: %.1fms (glErr=0x%x)\n", _fin_ms, (unsigned int)glGetError());
+            fflush(stderr);
+        }
+    }
 
     uint32_t prst[2] = { 0x50525354u, (uint32_t)bld_ahb_cur };
     if (bld_send_all(bld_ahb_fd, prst, sizeof(prst)) != 0) {
@@ -436,7 +453,8 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
         f.write(rsrc)
     print("Patched vrend_renderer.c: Stage 2 Zero-Copy AHardwareBuffer present hook inserted!")
 
-# Stage 3A: Mali-G52 MC2 FP16 (mediump) fragment shader boost in vrend_shader.c
+# Stage 2E: Keep fragment shaders at safe 32-bit highp by default (prevents Mali-G52 5000ms JS_HARD_STOP GPU hangs on PC shaders).
+# Opt-in FP16 testing remains available via BLD_MALI_FP16=1 at runtime.
 sh_path = ""
 for r, _, fs in os.walk(root_dir):
     if "vrend_shader.c" in fs:
@@ -445,15 +463,15 @@ for r, _, fs in os.walk(root_dir):
 assert sh_path, "vrend_shader.c not found!"
 with open(sh_path, "r", encoding="utf-8") as f:
     shsrc = f.read()
-if "BLD_MALI_FP16" not in shsrc:
-    rep_fp16 = 'emit_hdr(glsl_strbufs, (ctx->prog_type == TGSI_PROCESSOR_FRAGMENT) ? "precision mediump float;\\n" : "precision highp float;\\n"); /* BLD_MALI_FP16 */'
+if "BLD_MALI_FP16_OPTIN" not in shsrc:
+    rep_fp16 = 'emit_hdr(glsl_strbufs, (ctx->prog_type == TGSI_PROCESSOR_FRAGMENT && getenv("BLD_MALI_FP16") && getenv("BLD_MALI_FP16")[0] == \'1\') ? "precision mediump float;\\n" : "precision highp float;\\n"); /* BLD_MALI_FP16_OPTIN */'
     shsrc2, n_fp16 = re.subn(
         r'emit_hdr\s*\(\s*glsl_strbufs\s*,\s*"precision highp float;\\n"\s*\)\s*;',
         lambda _m: rep_fp16,
         shsrc,
     )
     if n_fp16 == 0:
-        rep_fp16_2 = '((ctx->prog_type == TGSI_PROCESSOR_FRAGMENT) ? "precision mediump float;\\n" : "precision highp float;\\n") /* BLD_MALI_FP16 */'
+        rep_fp16_2 = '((ctx->prog_type == TGSI_PROCESSOR_FRAGMENT && getenv("BLD_MALI_FP16") && getenv("BLD_MALI_FP16")[0] == \'1\') ? "precision mediump float;\\n" : "precision highp float;\\n") /* BLD_MALI_FP16_OPTIN */'
         shsrc2, n_fp16 = re.subn(
             r'"precision highp float;\\n"',
             lambda _m: rep_fp16_2,
@@ -463,7 +481,7 @@ if "BLD_MALI_FP16" not in shsrc:
     assert n_fp16 > 0, "precision highp float not found in vrend_shader.c!"
     with open(sh_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(shsrc2)
-    print(f"Patched vrend_shader.c: Mali-G52 FP16 mediump fragment shaders enabled ({n_fp16})!")
+    print(f"Patched vrend_shader.c: safe highp default restored (opt-in BLD_MALI_FP16=1) ({n_fp16})!")
 
 # Silence virgl_fence_set_fd / export fence sync spam
 for r, _, fs in os.walk(root_dir):
@@ -474,9 +492,8 @@ for r, _, fs in os.walk(root_dir):
         with open(fp, "r", encoding="utf-8", errors="ignore") as f:
             txt = f.read()
         if "virgl_fence_set_fd: failed" in txt or "failed to export fence sync object" in txt:
-            txt2 = re.sub(r'virgl_error\(\s*"virgl_fence_set_fd: failed[^;]*\);', '/* BLD: silenced fence fd spam */', txt)
-            txt2 = re.sub(r'virgl_error\(\s*"failed to export fence sync object[^;]*\);', '/* BLD: silenced fence export spam */', txt2)
-            txt2 = re.sub(r'fprintf\(\s*stderr\s*,\s*"virgl_fence_set_fd: failed[^;]*\);', '/* BLD: silenced */', txt2)
+            txt2 = re.sub(r'[A-Za-z0-9_]+\s*\([^;]*virgl_fence_set_fd: failed[^;]*\)\s*;', '/* BLD: silenced fence fd spam */', txt, flags=re.S)
+            txt2 = re.sub(r'[A-Za-z0-9_]+\s*\([^;]*failed to export fence sync object[^;]*\)\s*;', '/* BLD: silenced fence export spam */', txt2, flags=re.S)
             if txt2 != txt:
                 with open(fp, "w", encoding="utf-8", newline="\n") as f:
                     f.write(txt2)
