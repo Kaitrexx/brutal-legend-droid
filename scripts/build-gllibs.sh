@@ -301,6 +301,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         setenv("LIBGL_GL", "21", 0);
         setenv("LIBGL_NPOT", "2", 0);
         setenv("LIBGL_FBO", "1", 0);
+        setenv("LIBGL_BLITSWAP", "0", 0);
         setenv("LIBGL_LOGSHADERERROR", "1", 0);
         initialize_gl4es();
 
@@ -415,15 +416,19 @@ static volatile int bld_trace_count = 0;
 
 void bld_trace_event(const char* tag) {
     if (!bld_egl_ready || !bld_glGetIntegerv) return;
+    int fbo = 0;
+    if (tag[0] == 'D') { /* DrawArrays / DrawElements / DrawRangeElements */
+        bld_glGetIntegerv(0x8CA6u, &fbo);
+        if (fbo != 0) bld_last_nonzero_fbo = fbo;
+    }
     if (bld_frames_sent != 4 && bld_frames_sent != 5) return;
     if (bld_trace_count >= 45) return;
-    int fbo = 0, prog = 0, vp[4] = {0, 0, 0, 0}, sc = 0, blend = 0;
-    bld_glGetIntegerv(0x8CA6u, &fbo);   /* GL_FRAMEBUFFER_BINDING */
+    int prog = 0, vp[4] = {0, 0, 0, 0}, sc = 0, blend = 0;
+    if (tag[0] != 'D') bld_glGetIntegerv(0x8CA6u, &fbo);
     bld_glGetIntegerv(0x8B8Du, &prog);  /* GL_CURRENT_PROGRAM */
     bld_glGetIntegerv(0x0BA2u, vp);     /* GL_VIEWPORT */
     bld_glGetIntegerv(0x0C11u, &sc);    /* GL_SCISSOR_TEST */
     bld_glGetIntegerv(0x0BE2u, &blend); /* GL_BLEND */
-    if (fbo != 0) bld_last_nonzero_fbo = fbo;
     unsigned int err = bld_glGetError ? bld_glGetError() : 0;
     int idx = ++bld_trace_count;
     fprintf(stderr, "[bld-xray #%d F%d] %s | fbo=%d prog=%d vp=(%d,%d,%d,%d) sc=%d blend=%d err=0x%x\n",
@@ -446,7 +451,12 @@ static void bld_egl_swap_and_send(void) {
     }
 
     int cur_fbo = 0;
+    int src_fbo = 0;
     unsigned int gl_err = 0;
+    size_t non_black = 0;
+    uint8_t mr = 0, mg = 0, mb = 0, ma = 0;
+    size_t px_count = (size_t)bld_w * (size_t)bld_h;
+
     if (bld_frame_buf) {
         if (bld_glGetIntegerv) bld_glGetIntegerv(0x8CA6u, &cur_fbo);
         if (cur_fbo != 0 && bld_glBindFramebuffer) {
@@ -454,7 +464,36 @@ static void bld_egl_swap_and_send(void) {
         }
         bld_glReadPixels(0, 0, bld_w, bld_h, 0x1908u, 0x1401u, bld_frame_buf);
         if (bld_glGetError) gl_err = bld_glGetError();
-        if (cur_fbo != 0 && bld_glBindFramebuffer) {
+
+        for (size_t i = 0; i < px_count; i += 16) {
+            const uint8_t* p = bld_frame_buf + i * 4u;
+            if (p[0] > mr) mr = p[0];
+            if (p[1] > mg) mg = p[1];
+            if (p[2] > mb) mb = p[2];
+            if (p[3] > ma) ma = p[3];
+            if (p[0] > 4 || p[1] > 4 || p[2] > 4) non_black++;
+        }
+
+        /* Fallback: if GL4ES BlitFBO left default FBO#0 black while game rendered into FBO#N, read FBO#N directly! */
+        if (non_black == 0 && bld_last_nonzero_fbo != 0 && bld_glBindFramebuffer) {
+            bld_glBindFramebuffer(0x8D40u, (unsigned int)bld_last_nonzero_fbo);
+            bld_glReadPixels(0, 0, bld_w, bld_h, 0x1908u, 0x1401u, bld_frame_buf);
+            unsigned int ferr = bld_glGetError ? bld_glGetError() : 0;
+            if (ferr == 0) {
+                src_fbo = bld_last_nonzero_fbo;
+                mr = mg = mb = ma = 0;
+                for (size_t i = 0; i < px_count; i += 16) {
+                    const uint8_t* p = bld_frame_buf + i * 4u;
+                    if (p[0] > mr) mr = p[0];
+                    if (p[1] > mg) mg = p[1];
+                    if (p[2] > mb) mb = p[2];
+                    if (p[3] > ma) ma = p[3];
+                    if (p[0] > 4 || p[1] > 4 || p[2] > 4) non_black++;
+                }
+            }
+        }
+
+        if (bld_glBindFramebuffer) {
             bld_glBindFramebuffer(0x8D40u, (unsigned int)cur_fbo);
         }
     }
@@ -493,39 +532,10 @@ static void bld_egl_swap_and_send(void) {
     }
     bld_frames_sent++;
     if (bld_frames_sent == 1 || bld_frames_sent == 2 || bld_frames_sent == 5 || (bld_frames_sent % 10 == 0)) {
-        size_t non_black = 0;
-        uint8_t mr = 0, mg = 0, mb = 0, ma = 0;
-        size_t px_count = (size_t)bld_w * (size_t)bld_h;
-        for (size_t i = 0; i < px_count; i += 16) {
-            const uint8_t* p = bld_frame_buf + i * 4u;
-            if (p[0] > mr) mr = p[0];
-            if (p[1] > mg) mg = p[1];
-            if (p[2] > mb) mb = p[2];
-            if (p[3] > ma) ma = p[3];
-            if (p[0] > 4 || p[1] > 4 || p[2] > 4) non_black++;
-        }
-        fprintf(stderr, "[bld-egl] Frame #%d (%dx%d) nonBlk=%zu px0=(%u,%u,%u,%u) max=(%u,%u,%u,%u) fbo=%d err=0x%x\n",
-                bld_frames_sent, bld_w, bld_h, non_black,
+        fprintf(stderr, "[bld-egl] Frame #%d (%dx%d) srcFBO=%d nonBlk=%zu px0=(%u,%u,%u,%u) max=(%u,%u,%u,%u) err=0x%x\n",
+                bld_frames_sent, bld_w, bld_h, src_fbo, non_black,
                 bld_frame_buf[0], bld_frame_buf[1], bld_frame_buf[2], bld_frame_buf[3],
-                mr, mg, mb, ma, cur_fbo, gl_err);
-        if ((bld_frames_sent == 5 || bld_frames_sent == 10) && bld_last_nonzero_fbo != 0 && bld_glBindFramebuffer && bld_glReadPixels) {
-            static uint8_t fbo_probe[128 * 128 * 4];
-            memset(fbo_probe, 0, sizeof(fbo_probe));
-            bld_glBindFramebuffer(0x8D40u, (unsigned int)bld_last_nonzero_fbo);
-            bld_glReadPixels(0, 0, 128, 128, 0x1908u, 0x1401u, fbo_probe);
-            unsigned int ferr = bld_glGetError ? bld_glGetError() : 0;
-            bld_glBindFramebuffer(0x8D40u, (unsigned int)cur_fbo);
-            uint8_t fr = 0, fg = 0, fb = 0, fa = 0;
-            for (size_t k = 0; k < 128 * 128; k += 4) {
-                const uint8_t* q = fbo_probe + k * 4u;
-                if (q[0] > fr) fr = q[0];
-                if (q[1] > fg) fg = q[1];
-                if (q[2] > fb) fb = q[2];
-                if (q[3] > fa) fa = q[3];
-            }
-            fprintf(stderr, "[bld-xray] FBO#%d 128x128 max=(%u,%u,%u,%u) err=0x%x\n",
-                    bld_last_nonzero_fbo, fr, fg, fb, fa, ferr);
-        }
+                mr, mg, mb, ma, gl_err);
         fflush(stderr);
     }
 }
