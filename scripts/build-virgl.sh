@@ -81,8 +81,8 @@ pkg-config = '$WORK_DIR/android-pkg-config'
 [built-in options]
 c_args = ['-I$SYSROOT/include', '-fPIC', '-Wno-error=gnu-offsetof-extensions']
 cpp_args = ['-I$SYSROOT/include', '-fPIC']
-c_link_args = ['-L$SYSROOT/lib']
-cpp_link_args = ['-L$SYSROOT/lib']
+c_link_args = ['-L$SYSROOT/lib', '-landroid']
+cpp_link_args = ['-L$SYSROOT/lib', '-landroid']
 
 [properties]
 needs_exe_wrapper = true
@@ -217,6 +217,241 @@ if "BLD_NO_PERMANENT_IN_ERROR" not in rsrc:
     with open(rend_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(rsrc2)
     print(f"Patched vrend_renderer.c: neutralized {n_err} ctx->in_error poisons, rate-limited reporter ({n_rep})")
+
+# Stage 2: Zero-Copy AHardwareBuffer GPU-to-GPU present hook in vrend_renderer.c
+# Intercepts 1x1 FROM_HOST trigger on FBO texture -> GPU glBlitFramebuffer into shared AHardwareBuffer -> 8-byte notify!
+with open(rend_path, "r", encoding="utf-8") as f:
+    rsrc = f.read()
+
+if "BLD_AHB_ZERO_COPY" not in rsrc:
+    ahb_helper = """
+/* === BLD_AHB_ZERO_COPY (Stage 2: Android NDK API 26+ Zero-Copy GPU Present) === */
+#include <android/hardware_buffer.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <epoxy/egl.h>
+
+#ifndef EGL_NATIVE_BUFFER_ANDROID
+#define EGL_NATIVE_BUFFER_ANDROID 0x3140
+#endif
+#ifndef EGL_IMAGE_PRESERVED_KHR
+#define EGL_IMAGE_PRESERVED_KHR 0x30D2
+#endif
+
+typedef EGLClientBuffer (*bld_pfn_eglGetNativeClientBufferANDROID)(const struct AHardwareBuffer *buffer);
+typedef EGLImageKHR (*bld_pfn_eglCreateImageKHR)(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
+typedef EGLBoolean (*bld_pfn_eglDestroyImageKHR)(EGLDisplay dpy, EGLImageKHR image);
+typedef void (*bld_pfn_glEGLImageTargetTexture2DOES)(GLenum target, void *image);
+
+static int bld_ahb_fd = -1;
+static int bld_ahb_w = 0, bld_ahb_h = 0, bld_ahb_cur = 0, bld_ahb_ready = 0;
+static AHardwareBuffer *bld_ahb_bufs[2] = { NULL, NULL };
+static EGLImageKHR bld_ahb_imgs[2] = { EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR };
+static GLuint bld_ahb_texs[2] = { 0, 0 };
+static GLuint bld_ahb_fbos[2] = { 0, 0 };
+static GLuint bld_ahb_src_fbo = 0;
+
+static bld_pfn_eglGetNativeClientBufferANDROID bld_eglGetNativeClientBufferANDROID = NULL;
+static bld_pfn_eglCreateImageKHR bld_eglCreateImageKHR = NULL;
+static bld_pfn_eglDestroyImageKHR bld_eglDestroyImageKHR = NULL;
+static bld_pfn_glEGLImageTargetTexture2DOES bld_glEGLImageTargetTexture2DOES = NULL;
+
+static int bld_send_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static void bld_ahb_cleanup(EGLDisplay dpy) {
+    for (int i = 0; i < 2; i++) {
+        if (bld_ahb_fbos[i]) { glDeleteFramebuffers(1, &bld_ahb_fbos[i]); bld_ahb_fbos[i] = 0; }
+        if (bld_ahb_texs[i]) { glDeleteTextures(1, &bld_ahb_texs[i]); bld_ahb_texs[i] = 0; }
+        if (bld_ahb_imgs[i] != EGL_NO_IMAGE_KHR && bld_eglDestroyImageKHR && dpy != EGL_NO_DISPLAY) {
+            bld_eglDestroyImageKHR(dpy, bld_ahb_imgs[i]);
+            bld_ahb_imgs[i] = EGL_NO_IMAGE_KHR;
+        }
+        if (bld_ahb_bufs[i]) { AHardwareBuffer_release(bld_ahb_bufs[i]); bld_ahb_bufs[i] = NULL; }
+    }
+    bld_ahb_w = 0; bld_ahb_h = 0; bld_ahb_ready = 0;
+}
+
+static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
+    const char *sock_path = getenv("BLD_AHB_SOCK");
+    if (!sock_path || !sock_path[0]) return 0;
+
+    EGLDisplay dpy = eglGetCurrentDisplay();
+    if (dpy == EGL_NO_DISPLAY) return 0;
+
+    if (!bld_eglGetNativeClientBufferANDROID) {
+        bld_eglGetNativeClientBufferANDROID = (bld_pfn_eglGetNativeClientBufferANDROID)eglGetProcAddress("eglGetNativeClientBufferANDROID");
+        bld_eglCreateImageKHR = (bld_pfn_eglCreateImageKHR)eglGetProcAddress("eglCreateImageKHR");
+        bld_eglDestroyImageKHR = (bld_pfn_eglDestroyImageKHR)eglGetProcAddress("eglDestroyImageKHR");
+        bld_glEGLImageTargetTexture2DOES = (bld_pfn_glEGLImageTargetTexture2DOES)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    }
+    if (!bld_eglGetNativeClientBufferANDROID || !bld_eglCreateImageKHR || !bld_glEGLImageTargetTexture2DOES) {
+        return 0;
+    }
+
+    if (bld_ahb_fd < 0) {
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return 0;
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            close(fd);
+            return 0;
+        }
+        bld_ahb_fd = fd;
+    }
+
+    if (!bld_ahb_ready || bld_ahb_w != w || bld_ahb_h != h) {
+        bld_ahb_cleanup(dpy);
+        GLint prev_tex = 0, prev_fbo = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_fbo);
+
+        AHardwareBuffer_Desc desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.width = (uint32_t)w;
+        desc.height = (uint32_t)h;
+        desc.layers = 1;
+        desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
+
+        const EGLint attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+        int ok = 1;
+        for (int i = 0; i < 2; i++) {
+            if (AHardwareBuffer_allocate(&desc, &bld_ahb_bufs[i]) != 0 || !bld_ahb_bufs[i]) { ok = 0; break; }
+            EGLClientBuffer cb = bld_eglGetNativeClientBufferANDROID(bld_ahb_bufs[i]);
+            if (!cb) { ok = 0; break; }
+            bld_ahb_imgs[i] = bld_eglCreateImageKHR(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cb, attrs);
+            if (bld_ahb_imgs[i] == EGL_NO_IMAGE_KHR) { ok = 0; break; }
+            glGenTextures(1, &bld_ahb_texs[i]);
+            glBindTexture(GL_TEXTURE_2D, bld_ahb_texs[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            bld_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, bld_ahb_imgs[i]);
+
+            glGenFramebuffers(1, &bld_ahb_fbos[i]);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bld_ahb_fbos[i]);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, bld_ahb_texs[i], 0);
+            if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { ok = 0; break; }
+
+            uint32_t hdr[4] = { 0x41484231u, (uint32_t)i, (uint32_t)w, (uint32_t)h };
+            if (bld_send_all(bld_ahb_fd, hdr, sizeof(hdr)) != 0 ||
+                AHardwareBuffer_sendHandleToUnixSocket(bld_ahb_bufs[i], bld_ahb_fd) != 0) {
+                ok = 0; break;
+            }
+        }
+        glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_fbo);
+        if (!ok) {
+            fprintf(stderr, "[virgl-ahb] AHB setup failed for %dx%d\\n", w, h);
+            bld_ahb_cleanup(dpy);
+            close(bld_ahb_fd); bld_ahb_fd = -1;
+            return 0;
+        }
+        if (!bld_ahb_src_fbo) glGenFramebuffers(1, &bld_ahb_src_fbo);
+        bld_ahb_w = w; bld_ahb_h = h; bld_ahb_cur = 0; bld_ahb_ready = 1;
+        fprintf(stderr, "[virgl-ahb] Zero-Copy AHardwareBuffer active: %dx%d (2x GPU buffers)\\n", w, h);
+        fflush(stderr);
+    }
+
+    GLint prev_read = 0, prev_draw = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, bld_ahb_src_fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src_tex, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bld_ahb_fbos[bld_ahb_cur]);
+    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw);
+    glFlush();
+
+    uint32_t prst[2] = { 0x50525354u, (uint32_t)bld_ahb_cur };
+    if (bld_send_all(bld_ahb_fd, prst, sizeof(prst)) != 0) {
+        close(bld_ahb_fd); bld_ahb_fd = -1; bld_ahb_ready = 0;
+        return 0;
+    }
+    bld_ahb_cur ^= 1;
+    return 1;
+}
+/* === END BLD_AHB_ZERO_COPY === */
+"""
+    m_fn = re.search(
+        r'(static\s+int\s+vrend_renderer_transfer_send_iov\s*\([^{]*\)\s*\{)',
+        rsrc,
+        re.S,
+    )
+    assert m_fn, "vrend_renderer_transfer_send_iov not found in vrend_renderer.c!"
+    hook = (
+        "\n   if (info && info->box && info->box->x == 0 && info->box->y == 0 && "
+        "info->box->width == 1 && info->box->height == 1 && res && res->id != 0 && "
+        "res->target == GL_TEXTURE_2D && res->base.width0 >= 320 && res->base.height0 >= 240) {\n"
+        "      if (bld_ahb_present_texture(res->id, (int)res->base.width0, (int)res->base.height0)) return 0;\n"
+        "   }\n"
+    )
+    rsrc = rsrc[:m_fn.start()] + ahb_helper + "\n" + m_fn.group(1) + hook + rsrc[m_fn.end():]
+    with open(rend_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(rsrc)
+    print("Patched vrend_renderer.c: Stage 2 Zero-Copy AHardwareBuffer present hook inserted!")
+
+# Stage 3A: Mali-G52 MC2 FP16 (mediump) fragment shader boost in vrend_shader.c
+sh_path = ""
+for r, _, fs in os.walk(root_dir):
+    if "vrend_shader.c" in fs:
+        sh_path = os.path.join(r, "vrend_shader.c")
+        break
+assert sh_path, "vrend_shader.c not found!"
+with open(sh_path, "r", encoding="utf-8") as f:
+    shsrc = f.read()
+if "BLD_MALI_FP16" not in shsrc:
+    shsrc2, n_fp16 = re.subn(
+        r'emit_hdr\s*\(\s*glsl_strbufs\s*,\s*"precision highp float;\\n"\s*\)\s*;',
+        'emit_hdr(glsl_strbufs, (ctx->prog_type == TGSI_PROCESSOR_FRAGMENT) ? "precision mediump float;\\n" : "precision highp float;\\n"); /* BLD_MALI_FP16 */',
+        shsrc,
+    )
+    if n_fp16 == 0:
+        shsrc2, n_fp16 = re.subn(
+            r'"precision highp float;\\n"',
+            '((ctx->prog_type == TGSI_PROCESSOR_FRAGMENT) ? "precision mediump float;\\n" : "precision highp float;\\n") /* BLD_MALI_FP16 */',
+            shsrc,
+            count=1,
+        )
+    assert n_fp16 > 0, "precision highp float not found in vrend_shader.c!"
+    with open(sh_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(shsrc2)
+    print(f"Patched vrend_shader.c: Mali-G52 FP16 mediump fragment shaders enabled ({n_fp16})!")
+
+# Silence virgl_fence_set_fd / export fence sync spam
+for r, _, fs in os.walk(root_dir):
+    for fn in fs:
+        if not fn.endswith(".c"):
+            continue
+        fp = os.path.join(r, fn)
+        with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+            txt = f.read()
+        if "virgl_fence_set_fd: failed" in txt or "failed to export fence sync object" in txt:
+            txt2 = re.sub(r'virgl_error\(\s*"virgl_fence_set_fd: failed[^;]*\);', '/* BLD: silenced fence fd spam */', txt)
+            txt2 = re.sub(r'virgl_error\(\s*"failed to export fence sync object[^;]*\);', '/* BLD: silenced fence export spam */', txt2)
+            txt2 = re.sub(r'fprintf\(\s*stderr\s*,\s*"virgl_fence_set_fd: failed[^;]*\);', '/* BLD: silenced */', txt2)
+            if txt2 != txt:
+                with open(fp, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(txt2)
+                print("Silenced fence fd log spam in:", fp)
 
 # Also ensure vtest_submit_cmd NEVER kills the client socket on non-fatal submit_cmd errors
 vtest_path = ""

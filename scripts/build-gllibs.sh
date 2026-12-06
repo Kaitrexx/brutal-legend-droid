@@ -838,6 +838,41 @@ static void bld_egl_swap_and_send(void) {
     uint64_t t_map_ns = 0;
     uint64_t t_copy_ns = 0;
 
+    /* Stage 2 Zero-Copy fast path: 1x1 pixel read triggers GPU-to-GPU AHardwareBuffer blit inside virgl_test_server! */
+    static int bld_zc_mode = -1;
+    if (bld_zc_mode < 0) {
+        const char* zc = getenv("BLD_ZERO_COPY");
+        bld_zc_mode = (zc && zc[0] == '1') ? 1 : 0;
+    }
+    if (bld_zc_mode == 1) {
+        int prev_read = 0;
+        if (bld_glGetIntegerv) bld_glGetIntegerv(0x8CAAu, &prev_read);
+        if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, 0u);
+        uint32_t dummy_px = 0;
+        uint64_t t_m0 = bld_now_ns();
+        bld_glReadPixels(0, 0, 1, 1, 0x1908u, 0x1401u, &dummy_px);
+        uint64_t t_m1 = bld_now_ns();
+        t_map_ns = t_m1 - t_m0;
+        if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
+        if (bld_glFlush) bld_glFlush();
+        uint64_t t_end = bld_now_ns();
+        t_copy_ns = t_end - t_m1;
+        if (bld_prof_last_end_ns > 0) {
+            bld_prof_sum_game_ns += (t_enter - bld_prof_last_end_ns);
+            bld_prof_sum_map_ns += t_map_ns;
+            bld_prof_sum_copy_ns += t_copy_ns;
+            bld_prof_sum_total_ns += (t_end - bld_prof_last_end_ns);
+            bld_prof_frames++;
+        }
+        bld_prof_last_end_ns = t_end;
+        bld_frames_sent++;
+        if (bld_frames_sent == 1 || bld_frames_sent == 2 || bld_frames_sent == 20 || (bld_frames_sent % 100 == 0)) {
+            fprintf(stderr, "[bld-gl] Frame #%d Zero-Copy AHB (%dx%d)\n", bld_frames_sent, bld_w, bld_h);
+            fflush(stderr);
+        }
+        return;
+    }
+
     int out_w = bld_w;
     int out_h = bld_h;
     int max_w = 800;

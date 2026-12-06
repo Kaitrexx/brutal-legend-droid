@@ -40,7 +40,7 @@ class Box64Runner(private val ctx: Context) {
         }
     }
 
-    private fun startVirglServer(sockFile: File, log: (String) -> Unit): Boolean {
+    private fun startVirglServer(sockFile: File, ahbSockPath: String?, log: (String) -> Unit): Boolean {
         stopVirglServer(log)
         val nativeDir = File(ctx.applicationInfo.nativeLibraryDir)
         val virglBin = File(nativeDir, "libvirgl_test_server.so")
@@ -61,6 +61,9 @@ class Box64Runner(private val ctx: Context) {
             val pb = ProcessBuilder(cmd)
             pb.directory(sockFile.parentFile)
             pb.redirectErrorStream(true)
+            if (!ahbSockPath.isNullOrEmpty()) {
+                pb.environment()["BLD_AHB_SOCK"] = ahbSockPath
+            }
             val proc = pb.start()
             virglProcess.set(proc)
             Thread {
@@ -265,7 +268,7 @@ class Box64Runner(private val ctx: Context) {
 
         // Start native Android Hardware VirGL server (Mali-G52 / Adreno GLES 3.2), fallback to softpipe if unavailable
         val virglSock = File(tmpDir, ".virgl_test")
-        val useVirgl = startVirglServer(virglSock, log)
+        val useVirgl = startVirglServer(virglSock, extraEnvOverrides["BLD_GPU_SOCK"], log)
 
         val env = linkedMapOf(
             "HOME" to homeDir.absolutePath,
@@ -300,6 +303,9 @@ class Box64Runner(private val ctx: Context) {
             env["VTEST_SOCKET_NAME"] = virglSock.absolutePath
             env["MESA_NO_ERROR"] = "1"
             env["MESA_GLTHREAD"] = "true"
+            if (!extraEnvOverrides["BLD_GPU_SOCK"].isNullOrEmpty()) {
+                env["BLD_ZERO_COPY"] = "1"
+            }
         } else {
             env["MESA_GL_VERSION_OVERRIDE"] = "3.3COMPAT"
             env["MESA_GLSL_VERSION_OVERRIDE"] = "330"

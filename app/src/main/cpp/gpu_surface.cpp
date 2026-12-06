@@ -1,8 +1,11 @@
 #include <jni.h>
+#include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -10,11 +13,11 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <chrono>
-#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -23,7 +26,19 @@
 #define GLOGI(...) __android_log_print(ANDROID_LOG_INFO, "BLGpuSurface", __VA_ARGS__)
 #define GLOGE(...) __android_log_print(ANDROID_LOG_ERROR, "BLGpuSurface", __VA_ARGS__)
 
+#ifndef EGL_NATIVE_BUFFER_ANDROID
+#define EGL_NATIVE_BUFFER_ANDROID 0x3140
+#endif
+#ifndef EGL_IMAGE_PRESERVED_KHR
+#define EGL_IMAGE_PRESERVED_KHR 0x30D2
+#endif
+
 namespace {
+
+typedef EGLClientBuffer (*pfn_eglGetNativeClientBufferANDROID)(const struct AHardwareBuffer *buffer);
+typedef EGLImageKHR (*pfn_eglCreateImageKHR)(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
+typedef EGLBoolean (*pfn_eglDestroyImageKHR)(EGLDisplay dpy, EGLImageKHR image);
+typedef void (*pfn_glEGLImageTargetTexture2DOES)(GLenum target, GLeglImageOES image);
 
 const char* kVertShader = R"(#version 300 es
 layout(location = 0) in vec2 aPos;
@@ -77,6 +92,20 @@ struct GpuState {
     bool hasFrame = false;
     bool frameDirty = false;
     int inputSockFd = -1;
+
+    // Zero-Copy AHardwareBuffer slots (double buffered)
+    bool useAhb = false;
+    int ahbActiveSlot = 0;
+    AHardwareBuffer* pendingAhb[2] = { nullptr, nullptr };
+    bool pendingAhbDirty[2] = { false, false };
+    AHardwareBuffer* boundAhb[2] = { nullptr, nullptr };
+    EGLImageKHR ahbImgs[2] = { EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR };
+    GLuint ahbTexs[2] = { 0, 0 };
+
+    pfn_eglGetNativeClientBufferANDROID fnGetNativeBuf = nullptr;
+    pfn_eglCreateImageKHR fnCreateImg = nullptr;
+    pfn_eglDestroyImageKHR fnDestroyImg = nullptr;
+    pfn_glEGLImageTargetTexture2DOES fnImgTex = nullptr;
 };
 
 GpuState g_gpu;
@@ -105,7 +134,6 @@ void initQuadResourcesLocked() {
     glDeleteShader(vs);
     glDeleteShader(fs);
 
-    // glReadPixels returns bottom-to-top rows -> row 0 (v=0) is screen bottom (y=-1)
     const float verts[] = {
         -1.f, -1.f, 0.f, 0.f,
          1.f, -1.f, 1.f, 0.f,
@@ -130,6 +158,24 @@ void initQuadResourcesLocked() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glGenTextures(2, g_gpu.ahbTexs);
+    for (int i = 0; i < 2; i++) {
+        glBindTexture(GL_TEXTURE_2D, g_gpu.ahbTexs[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+
+    g_gpu.fnGetNativeBuf = reinterpret_cast<pfn_eglGetNativeClientBufferANDROID>(
+        eglGetProcAddress("eglGetNativeClientBufferANDROID"));
+    g_gpu.fnCreateImg = reinterpret_cast<pfn_eglCreateImageKHR>(
+        eglGetProcAddress("eglCreateImageKHR"));
+    g_gpu.fnDestroyImg = reinterpret_cast<pfn_eglDestroyImageKHR>(
+        eglGetProcAddress("eglDestroyImageKHR"));
+    g_gpu.fnImgTex = reinterpret_cast<pfn_glEGLImageTargetTexture2DOES>(
+        eglGetProcAddress("glEGLImageTargetTexture2DOES"));
 }
 
 bool readExact(int fd, void* dst, size_t len) {
@@ -150,7 +196,7 @@ bool readExact(int fd, void* dst, size_t len) {
 }
 
 void ipcServerLoop(int listenFd) {
-    GLOGI("IPC frame receiver başladı");
+    GLOGI("IPC frame receiver başladı (Zero-Copy AHB + CPU fallback)");
     while (g_gpu.ipcRunning.load()) {
         pollfd pfd{};
         pfd.fd = listenFd;
@@ -165,6 +211,43 @@ void ipcServerLoop(int listenFd) {
         while (g_gpu.ipcRunning.load()) {
             uint32_t hdr[2] = {0, 0};
             if (!readExact(client, hdr, sizeof(hdr))) break;
+
+            if (hdr[0] == 0x41484231u) {
+                // 'AHB1': Zero-Copy AHardwareBuffer registration
+                const uint32_t slot = hdr[1] & 1u;
+                uint32_t dims[2] = {0, 0};
+                if (!readExact(client, dims, sizeof(dims))) break;
+                AHardwareBuffer* ahb = nullptr;
+                if (AHardwareBuffer_recvHandleFromUnixSocket(client, &ahb) != 0 || !ahb) {
+                    GLOGE("AHardwareBuffer_recvHandleFromUnixSocket failed!");
+                    break;
+                }
+                {
+                    std::lock_guard<std::mutex> fl(g_gpu.frameMu);
+                    if (g_gpu.pendingAhb[slot]) AHardwareBuffer_release(g_gpu.pendingAhb[slot]);
+                    g_gpu.pendingAhb[slot] = ahb;
+                    g_gpu.pendingAhbDirty[slot] = true;
+                }
+                GLOGI("Zero-Copy AHB slot %u alındı (%ux%u)", slot, dims[0], dims[1]);
+                continue;
+            }
+
+            if (hdr[0] == 0x50525354u) {
+                // 'PRST': Zero-Copy present notification (8 bytes!)
+                const int slot = static_cast<int>(hdr[1] & 1u);
+                {
+                    std::lock_guard<std::mutex> fl(g_gpu.frameMu);
+                    g_gpu.ahbActiveSlot = slot;
+                    g_gpu.useAhb = true;
+                    g_gpu.hasFrame = true;
+                    g_gpu.frameDirty = true;
+                    g_gpu.gameFrameCount.fetch_add(1, std::memory_order_relaxed);
+                }
+                g_gpu.frameCv.notify_one();
+                continue;
+            }
+
+            // Legacy CPU pixel frame fallback (w <= 4096)
             const uint32_t w = hdr[0];
             const uint32_t h = hdr[1];
             if (w == 0 || h == 0 || w > 4096 || h > 4096) break;
@@ -177,6 +260,7 @@ void ipcServerLoop(int listenFd) {
                 g_gpu.pendingPixels.swap(recvBuf);
                 g_gpu.pendingW = w;
                 g_gpu.pendingH = h;
+                g_gpu.useAhb = false;
                 g_gpu.hasFrame = true;
                 g_gpu.frameDirty = true;
                 g_gpu.gameFrameCount.fetch_add(1, std::memory_order_relaxed);
@@ -193,17 +277,13 @@ void stopIpcLocked() {
     g_gpu.ipcRunning.store(false);
     g_gpu.frameCv.notify_all();
     int cfd = g_gpu.ipcClientFd.exchange(-1);
-    if (cfd >= 0) {
-        shutdown(cfd, SHUT_RDWR);
-    }
+    if (cfd >= 0) shutdown(cfd, SHUT_RDWR);
     if (g_gpu.ipcSockFd >= 0) {
         shutdown(g_gpu.ipcSockFd, SHUT_RDWR);
         close(g_gpu.ipcSockFd);
         g_gpu.ipcSockFd = -1;
     }
-    if (g_gpu.ipcThread.joinable()) {
-        g_gpu.ipcThread.join();
-    }
+    if (g_gpu.ipcThread.joinable()) g_gpu.ipcThread.join();
     if (!g_gpu.ipcSockPath.empty()) {
         unlink(g_gpu.ipcSockPath.c_str());
         g_gpu.ipcSockPath.clear();
@@ -214,6 +294,14 @@ void destroyEglLocked() {
     g_gpu.ready = false;
     stopIpcLocked();
     if (g_gpu.display != EGL_NO_DISPLAY) {
+        for (int i = 0; i < 2; i++) {
+            if (g_gpu.ahbImgs[i] != EGL_NO_IMAGE_KHR && g_gpu.fnDestroyImg) {
+                g_gpu.fnDestroyImg(g_gpu.display, g_gpu.ahbImgs[i]);
+                g_gpu.ahbImgs[i] = EGL_NO_IMAGE_KHR;
+            }
+            if (g_gpu.ahbTexs[i]) { glDeleteTextures(1, &g_gpu.ahbTexs[i]); g_gpu.ahbTexs[i] = 0; }
+            if (g_gpu.boundAhb[i]) { AHardwareBuffer_release(g_gpu.boundAhb[i]); g_gpu.boundAhb[i] = nullptr; }
+        }
         if (g_gpu.tex) { glDeleteTextures(1, &g_gpu.tex); g_gpu.tex = 0; }
         if (g_gpu.vbo) { glDeleteBuffers(1, &g_gpu.vbo); g_gpu.vbo = 0; }
         if (g_gpu.vao) { glDeleteVertexArrays(1, &g_gpu.vao); g_gpu.vao = 0; }
@@ -238,7 +326,12 @@ void destroyEglLocked() {
     g_gpu.height = 0;
     {
         std::lock_guard<std::mutex> fl(g_gpu.frameMu);
+        for (int i = 0; i < 2; i++) {
+            if (g_gpu.pendingAhb[i]) { AHardwareBuffer_release(g_gpu.pendingAhb[i]); g_gpu.pendingAhb[i] = nullptr; }
+            g_gpu.pendingAhbDirty[i] = false;
+        }
         g_gpu.pendingPixels.clear();
+        g_gpu.useAhb = false;
         g_gpu.hasFrame = false;
         g_gpu.frameDirty = false;
         g_gpu.texW = 0;
@@ -325,7 +418,7 @@ Java_com_kaitrexx_brutallegend_NativeBridge_initGpuSurface(
         return env->NewStringUTF("ERR: eglMakeCurrent uğursuz oldu");
     }
 
-    eglSwapInterval(dpy, 1);
+    eglSwapInterval(dpy, 0);
 
     g_gpu.window = win;
     g_gpu.display = dpy;
@@ -371,10 +464,39 @@ Java_com_kaitrexx_brutallegend_NativeBridge_renderGpuFrame(JNIEnv* /*env*/, jobj
     g_gpu.frameCount++;
     glViewport(0, 0, g_gpu.width, g_gpu.height);
 
-    bool drawTex = false;
+    GLuint activeTex = 0;
     {
         std::lock_guard<std::mutex> fl(g_gpu.frameMu);
-        if (g_gpu.hasFrame && g_gpu.tex && g_gpu.program) {
+        if (g_gpu.useAhb && g_gpu.program && g_gpu.fnGetNativeBuf && g_gpu.fnCreateImg && g_gpu.fnImgTex) {
+            for (int i = 0; i < 2; i++) {
+                if (g_gpu.pendingAhbDirty[i] && g_gpu.pendingAhb[i]) {
+                    if (g_gpu.ahbImgs[i] != EGL_NO_IMAGE_KHR && g_gpu.fnDestroyImg) {
+                        g_gpu.fnDestroyImg(g_gpu.display, g_gpu.ahbImgs[i]);
+                        g_gpu.ahbImgs[i] = EGL_NO_IMAGE_KHR;
+                    }
+                    if (g_gpu.boundAhb[i]) AHardwareBuffer_release(g_gpu.boundAhb[i]);
+                    g_gpu.boundAhb[i] = g_gpu.pendingAhb[i];
+                    g_gpu.pendingAhb[i] = nullptr;
+                    g_gpu.pendingAhbDirty[i] = false;
+
+                    EGLClientBuffer cb = g_gpu.fnGetNativeBuf(g_gpu.boundAhb[i]);
+                    const EGLint attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+                    if (cb) {
+                        g_gpu.ahbImgs[i] = g_gpu.fnCreateImg(
+                            g_gpu.display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cb, attrs);
+                        if (g_gpu.ahbImgs[i] != EGL_NO_IMAGE_KHR) {
+                            glBindTexture(GL_TEXTURE_2D, g_gpu.ahbTexs[i]);
+                            g_gpu.fnImgTex(GL_TEXTURE_2D, g_gpu.ahbImgs[i]);
+                        }
+                    }
+                }
+            }
+            int s = g_gpu.ahbActiveSlot & 1;
+            if (g_gpu.ahbImgs[s] != EGL_NO_IMAGE_KHR) {
+                activeTex = g_gpu.ahbTexs[s];
+            }
+            g_gpu.frameDirty = false;
+        } else if (g_gpu.hasFrame && g_gpu.tex && g_gpu.program) {
             if (g_gpu.frameDirty && !g_gpu.pendingPixels.empty()) {
                 glBindTexture(GL_TEXTURE_2D, g_gpu.tex);
                 if (g_gpu.texW == g_gpu.pendingW && g_gpu.texH == g_gpu.pendingH) {
@@ -392,16 +514,14 @@ Java_com_kaitrexx_brutallegend_NativeBridge_renderGpuFrame(JNIEnv* /*env*/, jobj
                 }
                 g_gpu.frameDirty = false;
             }
-            drawTex = true;
+            activeTex = g_gpu.tex;
         }
     }
 
-    if (drawTex) {
-        glClearColor(0.f, 0.f, 0.f, 1.f);
-        glClear(GL_COLOR_BUFFER_BIT);
+    if (activeTex != 0) {
         glUseProgram(g_gpu.program);
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, g_gpu.tex);
+        glBindTexture(GL_TEXTURE_2D, activeTex);
         glBindVertexArray(g_gpu.vao);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glBindVertexArray(0);
