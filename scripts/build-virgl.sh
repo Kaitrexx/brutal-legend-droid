@@ -399,9 +399,9 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
     assert m_fn, "vrend_renderer_transfer_send_iov not found in vrend_renderer.c!"
     hook = (
         "\n   if (info && info->box && info->box->x == 0 && info->box->y == 0 && "
-        "info->box->width == 1 && info->box->height == 1 && res && res->id != 0 && "
+        "info->box->width == 1 && info->box->height == 1 && res && res->gl_id != 0 && "
         "res->target == GL_TEXTURE_2D && res->base.width0 >= 320 && res->base.height0 >= 240) {\n"
-        "      if (bld_ahb_present_texture(res->id, (int)res->base.width0, (int)res->base.height0)) return 0;\n"
+        "      if (bld_ahb_present_texture(res->gl_id, (int)res->base.width0, (int)res->base.height0)) return 0;\n"
         "   }\n"
     )
     rsrc = rsrc[:m_fn.start()] + ahb_helper + "\n" + m_fn.group(1) + hook + rsrc[m_fn.end():]
@@ -419,15 +419,17 @@ assert sh_path, "vrend_shader.c not found!"
 with open(sh_path, "r", encoding="utf-8") as f:
     shsrc = f.read()
 if "BLD_MALI_FP16" not in shsrc:
+    rep_fp16 = 'emit_hdr(glsl_strbufs, (ctx->prog_type == TGSI_PROCESSOR_FRAGMENT) ? "precision mediump float;\\n" : "precision highp float;\\n"); /* BLD_MALI_FP16 */'
     shsrc2, n_fp16 = re.subn(
         r'emit_hdr\s*\(\s*glsl_strbufs\s*,\s*"precision highp float;\\n"\s*\)\s*;',
-        'emit_hdr(glsl_strbufs, (ctx->prog_type == TGSI_PROCESSOR_FRAGMENT) ? "precision mediump float;\\n" : "precision highp float;\\n"); /* BLD_MALI_FP16 */',
+        lambda _m: rep_fp16,
         shsrc,
     )
     if n_fp16 == 0:
+        rep_fp16_2 = '((ctx->prog_type == TGSI_PROCESSOR_FRAGMENT) ? "precision mediump float;\\n" : "precision highp float;\\n") /* BLD_MALI_FP16 */'
         shsrc2, n_fp16 = re.subn(
             r'"precision highp float;\\n"',
-            '((ctx->prog_type == TGSI_PROCESSOR_FRAGMENT) ? "precision mediump float;\\n" : "precision highp float;\\n") /* BLD_MALI_FP16 */',
+            lambda _m: rep_fp16_2,
             shsrc,
             count=1,
         )
