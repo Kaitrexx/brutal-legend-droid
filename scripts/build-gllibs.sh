@@ -290,6 +290,18 @@ static void bld_egl_init_and_bind(unsigned int mode) {
             return;
         }
 
+        /* Run GL4ES hardware probe FIRST: GetHardwareExtensions() calls eglTerminate()
+           on EGL_DEFAULT_DISPLAY, which would destroy our Pbuffer/context if created earlier! */
+        setvbuf(stdout, NULL, _IONBF, 0);
+        setenv("LIBGL_GLES", "libGLESv2.so.2", 0);
+        setenv("LIBGL_EGL", "libEGL.so.1", 0);
+        setenv("LIBGL_ES", "2", 0);
+        setenv("LIBGL_GL", "21", 0);
+        setenv("LIBGL_NPOT", "2", 0);
+        setenv("LIBGL_FBO", "1", 0);
+        setenv("LIBGL_LOGSHADERERROR", "1", 0);
+        initialize_gl4es();
+
         bld_egl_dpy = f_getDisplay(NULL);
         int maj = 0, min = 0;
         if (!bld_egl_dpy || !f_init(bld_egl_dpy, &maj, &min)) {
@@ -348,17 +360,6 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         fprintf(stderr, "[bld-egl] READY: EGL %d.%d | %dx%d | GLES=%s | RENDERER=%s\n",
                 maj, min, bld_w, bld_h, ver ? ver : "?", ren ? ren : "?");
         fflush(stderr);
-
-        setvbuf(stdout, NULL, _IONBF, 0);
-        setenv("LIBGL_GLES", "libGLESv2.so.2", 0);
-        setenv("LIBGL_EGL", "libEGL.so.1", 0);
-        setenv("LIBGL_ES", "2", 0);
-        setenv("LIBGL_GL", "21", 0);
-        setenv("LIBGL_NPOT", "2", 0);
-        setenv("LIBGL_FBO", "1", 0);
-        setenv("LIBGL_LOGSHADERERROR", "1", 0);
-        initialize_gl4es();
-        bld_eglMakeCurrent(bld_egl_dpy, bld_egl_surf, bld_egl_surf, bld_egl_ctx);
         bld_egl_ready = 1;
         bld_egl_in_progress = 0;
         if (!bld_stat_started) {
