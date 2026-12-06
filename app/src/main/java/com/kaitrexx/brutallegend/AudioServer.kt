@@ -24,7 +24,9 @@ class AudioServer {
     fun start(log: (String) -> Unit): Int {
         stop()
         return try {
-            val ss = ServerSocket(0, 2, InetAddress.getLoopbackAddress())
+            // Explicit IPv4 127.0.0.1 so Android dual-stack never binds IPv6 ::1 only
+            val ipv4Loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+            val ss = ServerSocket(0, 4, ipv4Loopback)
             serverSocket = ss
             port = ss.localPort
             running.set(true)
@@ -94,8 +96,8 @@ class AudioServer {
                     dis.readFully(pcmBuf, 0, byteLen)
                     track.write(pcmBuf, 0, byteLen)
                 }
-            } catch (_: Throwable) {
-                // Oyun bağlandı və ya axın bitdi
+            } catch (t: Throwable) {
+                log("[audio] Axın dayandı: ${t.javaClass.simpleName}: ${t.message}")
             } finally {
                 try { track?.stop() } catch (_: Throwable) {}
                 try { track?.release() } catch (_: Throwable) {}

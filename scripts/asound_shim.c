@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
 typedef unsigned long snd_pcm_uframes_t;
 typedef long snd_pcm_sframes_t;
@@ -296,17 +297,29 @@ static int bld_send_all(int fd, const void* data, size_t len) {
 }
 
 static void bld_audio_connect(bld_pcm_t* pcm) {
-    if (pcm->audio_fd >= 0 || pcm->audio_tried) return;
-    pcm->audio_tried = 1;
+    if (pcm->audio_fd >= 0 || pcm->audio_tried >= 3) return;
+    pcm->audio_tried++;
     const char* port_str = getenv("BLD_AUDIO_PORT");
-    if (!port_str || !port_str[0]) return;
+    if (!port_str || !port_str[0]) {
+        fprintf(stderr, "[bld-alsa] BLD_AUDIO_PORT yoxdur\n");
+        fflush(stderr);
+        return;
+    }
     int port = atoi(port_str);
     if (port <= 0 || port > 65535) return;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return;
+    if (fd < 0) {
+        fprintf(stderr, "[bld-alsa] socket(AF_INET) xəta: errno=%d (%s)\n", errno, strerror(errno));
+        fflush(stderr);
+        return;
+    }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 100000; /* 100ms send timeout so FMOD thread can NEVER deadlock */
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -314,11 +327,15 @@ static void bld_audio_connect(bld_pcm_t* pcm) {
     addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        fprintf(stderr, "[bld-alsa] connect(127.0.0.1:%d) xəta: errno=%d (%s)\n", port, errno, strerror(errno));
+        fflush(stderr);
         close(fd);
         return;
     }
     uint32_t hdr[2] = { pcm->rate ? pcm->rate : 48000u, pcm->channels ? pcm->channels : 2u };
     if (bld_send_all(fd, hdr, sizeof(hdr)) != 0) {
+        fprintf(stderr, "[bld-alsa] header send xəta: errno=%d\n", errno);
+        fflush(stderr);
         close(fd);
         return;
     }
@@ -384,14 +401,18 @@ snd_pcm_sframes_t snd_pcm_writei(bld_pcm_t* pcm, const void* buffer, snd_pcm_ufr
                 pcm->rate, pcm->channels, pcm->format, (unsigned long)pcm->period_size, (unsigned long)size);
         fflush(stderr);
     }
+    uint64_t played = played_frames(pcm);
+    if (played > pcm->frames_written + pcm->buffer_size) {
+        /* Resync monotonic clock after pause/init gap so FMOD never spins */
+        pcm->frames_written = played;
+    }
     bld_audio_push(pcm, buffer, size);
     pcm->frames_written += size;
     if (pcm->audio_fd < 0) {
-        uint64_t played = played_frames(pcm);
         if (pcm->frames_written > played + pcm->buffer_size) {
             uint64_t excess = pcm->frames_written - (played + pcm->buffer_size);
             uint64_t sleep_us = (excess * 1000000ULL) / (pcm->rate ? pcm->rate : 48000u);
-            if (sleep_us > 100000ULL) sleep_us = 100000ULL;
+            if (sleep_us > 50000ULL) sleep_us = 50000ULL;
             if (sleep_us > 0) usleep((useconds_t)sleep_us);
         }
     }
@@ -647,7 +668,7 @@ int snd_pcm_hwsync(bld_pcm_t* pcm) { return pcm ? 0 : -EINVAL; }
 snd_pcm_sframes_t snd_pcm_forward(bld_pcm_t* pcm, snd_pcm_uframes_t frames) { return pcm ? (snd_pcm_sframes_t)frames : -EINVAL; }
 snd_pcm_sframes_t snd_pcm_rewind(bld_pcm_t* pcm, snd_pcm_uframes_t frames) { return pcm ? (snd_pcm_sframes_t)frames : -EINVAL; }
 
-int snd_pcm_poll_descriptors_count(bld_pcm_t* pcm) { (void)pcm; return 1; }
+int snd_pcm_poll_descriptors_count(bld_pcm_t* pcm) { (void)pcm; return 0; }
 int snd_pcm_poll_descriptors(bld_pcm_t* pcm, void* pfds, unsigned int space) { (void)pcm; (void)pfds; (void)space; return 0; }
 int snd_pcm_poll_descriptors_revents(bld_pcm_t* pcm, void* pfds, unsigned int nfds, unsigned short* revents) {
     (void)pcm; (void)pfds; (void)nfds; if (revents) *revents = 0; return 0;
