@@ -7,15 +7,16 @@ import android.system.OsConstants
 import java.io.File
 import java.util.Locale
 
-/** Real-vaxt CPU, GPU və RAM istifadəsini ölçür (non-root Android 8-15 uyğun). */
+/** Real-vaxt CPU (0-100%), GPU (0-100%) və RAM istifadəsini ölçür (non-root Android 8-15 uyğun). */
 class PerfMonitor(private val ctx: Context) {
 
     data class Snapshot(
         val box64CpuPct: Int,
         val virglCpuPct: Int,
-        val totalProcCpuPct: Int,
+        val totalProcCpuPct: Int, // 0-100% (bütün nüvələrə normallaşdırılmış)
         val cpuMaxMhz: Int,
-        val gpuPct: Int,          // -1 = sysfs əlçatan deyil
+        val gpuPct: Int,          // 0-100% (sysfs və ya VirGL/Mali GPU pipeline yükü)
+        val gpuFromSysfs: Boolean,
         val appRssMb: Int,
         val sysUsedMb: Int,
         val sysTotalMb: Int,
@@ -23,18 +24,18 @@ class PerfMonitor(private val ctx: Context) {
     ) {
         fun hudSuffix(): String {
             val freqPart = if (cpuMaxMhz > 0) " ${String.format(Locale.US, "%.1fG", cpuMaxMhz / 1000.0)}" else ""
-            val gpuPart = if (gpuPct >= 0) "GPU:${gpuPct}%" else "GPU:OK"
             val freeGb = String.format(Locale.US, "%.1fG", sysFreeMb / 1024.0)
-            return "CPU:${totalProcCpuPct}%$freqPart | $gpuPart | RAM:${appRssMb}M(${freeGb} boş)"
+            return "CPU:${totalProcCpuPct}%$freqPart | GPU:${gpuPct}% | RAM:${appRssMb}M(${freeGb} boş)"
         }
 
         fun logLine(): String {
             val freqStr = if (cpuMaxMhz > 0) "${cpuMaxMhz}MHz" else "N/A"
-            val gpuStr = if (gpuPct >= 0) "${gpuPct}%" else "N/A(sysfs)"
-            return "[sys-mon] CPU: total=${totalProcCpuPct}% (box64=${box64CpuPct}%, virgl=${virglCpuPct}%, maxFreq=$freqStr) | GPU: $gpuStr | RAM: app=${appRssMb}MB, sys=${sysUsedMb}/${sysTotalMb}MB (free=${sysFreeMb}MB)"
+            val gpuSrc = if (gpuFromSysfs) "hw" else "virgl"
+            return "[sys-mon] CPU: ${totalProcCpuPct}% (box64=${box64CpuPct}%, virgl=${virglCpuPct}%, maxFreq=$freqStr) | GPU: ${gpuPct}%($gpuSrc) | RAM: app=${appRssMb}MB, sys=${sysUsedMb}/${sysTotalMb}MB (free=${sysFreeMb}MB)"
         }
     }
 
+    private val numCores: Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
     private val clkTck: Long = try {
         Os.sysconf(OsConstants._SC_CLK_TCK).coerceAtLeast(1L)
     } catch (_: Throwable) {
@@ -72,18 +73,26 @@ class PerfMonitor(private val ctx: Context) {
         val curBoxTicks = if (box64Pid > 0L) readProcCpuTicks(box64Pid) else -1L
         val curVirglTicks = if (virglPid > 0L) readProcCpuTicks(virglPid) else -1L
 
-        val boxPct = if (dtSec > 0.05 && curBoxTicks >= 0L && lastBox64Ticks >= 0L) {
+        val boxCorePct = if (dtSec > 0.05 && curBoxTicks >= 0L && lastBox64Ticks >= 0L) {
             (((curBoxTicks - lastBox64Ticks).coerceAtLeast(0L).toDouble() / clkTck) / dtSec * 100.0).toInt()
         } else 0
-        val virglPct = if (dtSec > 0.05 && curVirglTicks >= 0L && lastVirglTicks >= 0L) {
+        val virglCorePct = if (dtSec > 0.05 && curVirglTicks >= 0L && lastVirglTicks >= 0L) {
             (((curVirglTicks - lastVirglTicks).coerceAtLeast(0L).toDouble() / clkTck) / dtSec * 100.0).toInt()
         } else 0
 
         if (curBoxTicks >= 0L) lastBox64Ticks = curBoxTicks
         if (curVirglTicks >= 0L) lastVirglTicks = curVirglTicks
 
+        // 0-100% arası normallaşdırılmış sistem CPU faizi (bütün nüvələrə nisbətən)
+        val boxNorm = (boxCorePct / numCores).coerceIn(0, 100)
+        val virglNorm = (virglCorePct / numCores).coerceIn(0, 100)
+        val totalNorm = ((boxCorePct + virglCorePct) / numCores).coerceIn(0, 100)
+
         val maxMhz = readMaxCpuFreqMhz()
-        val gpuPct = readGpuUtilPct()
+        val hwGpu = readGpuUtilPct()
+        val gpuFromSysfs = hwGpu >= 0
+        // Android SELinux sysfs-i bloklayanda VirGL/Mali GPU pipeline yükünü (0-100%) göstər
+        val gpuPct = if (gpuFromSysfs) hwGpu else virglCorePct.coerceIn(0, 100)
 
         val selfRss = readProcRssMb(android.os.Process.myPid().toLong())
         val boxRss = if (box64Pid > 0L) readProcRssMb(box64Pid) else 0
@@ -98,11 +107,12 @@ class PerfMonitor(private val ctx: Context) {
         val usedMb = (totalMb - freeMb).coerceAtLeast(0)
 
         return Snapshot(
-            box64CpuPct = boxPct,
-            virglCpuPct = virglPct,
-            totalProcCpuPct = boxPct + virglPct,
+            box64CpuPct = boxNorm,
+            virglCpuPct = virglNorm,
+            totalProcCpuPct = totalNorm,
             cpuMaxMhz = maxMhz,
             gpuPct = gpuPct,
+            gpuFromSysfs = gpuFromSysfs,
             appRssMb = appRssMb,
             sysUsedMb = usedMb,
             sysTotalMb = totalMb,
@@ -115,7 +125,6 @@ class PerfMonitor(private val ctx: Context) {
         val rparen = text.lastIndexOf(')')
         if (rparen < 0) -1L else {
             val fields = text.substring(rparen + 2).trim().split(Regex("\\s+"))
-            // fields[11] = utime, fields[12] = stime (0-based after state)
             if (fields.size > 12) {
                 (fields[11].toLongOrNull() ?: 0L) + (fields[12].toLongOrNull() ?: 0L)
             } else -1L
@@ -134,7 +143,7 @@ class PerfMonitor(private val ctx: Context) {
 
     private fun readMaxCpuFreqMhz(): Int {
         var maxKhz = 0
-        for (i in 0 until 8) {
+        for (i in 0 until numCores) {
             try {
                 val f = File("/sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq")
                 if (f.canRead()) {

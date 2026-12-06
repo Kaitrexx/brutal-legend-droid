@@ -315,11 +315,6 @@ class Box64Runner(private val ctx: Context) {
             "BOX64_DYNAREC_NATIVEFLAGS" to "1",
             "BOX64_DYNAREC_ALIGNED_ATOMICS" to "0",
             "BOX64_DYNAREC_VOLATILE_METADATA" to "1",
-            "BOX64_DYNAREC_DIRTY" to "1",
-            "BOX64_DYNAREC_PAUSE" to "1",
-            "BOX64_DYNAREC_DIV0" to "0",
-            "BOX64_RDTSC_1GHZ" to "1",
-            "BOX64_MAXCPU" to "2",
             "BLD_GAME_W" to "1024",
             "BLD_GAME_H" to "768",
             "BOX64_BOX32" to "1",
@@ -343,13 +338,13 @@ class Box64Runner(private val ctx: Context) {
             env["VK_ICD_FILENAMES"] = icdJson.absolutePath
             env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
             env["MESA_NO_ERROR"] = "1"
-            env["MESA_GLTHREAD"] = "false"
+            env["MESA_GLTHREAD"] = "true"
             env["BLD_ZERO_COPY"] = "0"
             log("[vulkan] Vulkan 1.1+ (Mesa Zink + Venus) aktivdir -> $virtioPath")
         } else if (useVirgl) {
             env["VTEST_SOCKET_NAME"] = virglSock.absolutePath
             env["MESA_NO_ERROR"] = "1"
-            env["MESA_GLTHREAD"] = "false"
+            env["MESA_GLTHREAD"] = "true"
             if (!extraEnvOverrides["BLD_GPU_SOCK"].isNullOrEmpty()) {
                 env["BLD_ZERO_COPY"] = "1"
             }

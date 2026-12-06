@@ -213,11 +213,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun logAutoRecommendation() {
         val rec = when {
-            vulkanAtLeast11() -> "Vulkan 1.1+ (Zink)"
-            glesMajor >= 3 -> "OpenGL ES 3.0+ (GL4ES)"
+            glesMajor >= 3 -> "OpenGL ES $glesMajor.$glesMinor (VirGL Zero-Copy — ən sürətli və stabil)"
+            vulkanAtLeast11() -> "Vulkan $vulkanMajor.$vulkanMinor (Zink + Venus)"
             else -> "uyğun backend tapılmadı"
         }
-        log("Auto rejimdə seçiləcək backend: $rec")
+        log("Auto cihaz analizi: $rec")
     }
 
     private fun modeIndex(checkedId: Int): Int = when (checkedId) {
