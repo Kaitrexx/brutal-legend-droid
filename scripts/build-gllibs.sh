@@ -41,6 +41,7 @@ if "BLD_HINT_INIT_CONTEXT" not in src:
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 
 #define BLD_HINT_INIT_CONTEXT    0xB1D00001u
@@ -247,6 +248,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         if (td && td[0]) {
             char cdir[256];
             snprintf(cdir, sizeof(cdir), "%s/mesa_shader_cache", td);
+            mkdir(cdir, 0777);
             setenv("MESA_SHADER_CACHE_DIR", cdir, 0);
             setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
         }
@@ -408,6 +410,27 @@ void bld_egl_ensure_init(void) {
     }
 }
 
+static volatile int bld_last_nonzero_fbo = 0;
+static volatile int bld_trace_count = 0;
+
+void bld_trace_event(const char* tag) {
+    if (!bld_egl_ready || !bld_glGetIntegerv) return;
+    if (bld_frames_sent != 4 && bld_frames_sent != 5) return;
+    if (bld_trace_count >= 45) return;
+    int fbo = 0, prog = 0, vp[4] = {0, 0, 0, 0}, sc = 0, blend = 0;
+    bld_glGetIntegerv(0x8CA6u, &fbo);   /* GL_FRAMEBUFFER_BINDING */
+    bld_glGetIntegerv(0x8B8Du, &prog);  /* GL_CURRENT_PROGRAM */
+    bld_glGetIntegerv(0x0BA2u, vp);     /* GL_VIEWPORT */
+    bld_glGetIntegerv(0x0C11u, &sc);    /* GL_SCISSOR_TEST */
+    bld_glGetIntegerv(0x0BE2u, &blend); /* GL_BLEND */
+    if (fbo != 0) bld_last_nonzero_fbo = fbo;
+    unsigned int err = bld_glGetError ? bld_glGetError() : 0;
+    int idx = ++bld_trace_count;
+    fprintf(stderr, "[bld-xray #%d F%d] %s | fbo=%d prog=%d vp=(%d,%d,%d,%d) sc=%d blend=%d err=0x%x\n",
+            idx, bld_frames_sent + 1, tag, fbo, prog, vp[0], vp[1], vp[2], vp[3], sc, blend, err);
+    fflush(stderr);
+}
+
 static void bld_egl_swap_and_send(void) {
     if (!bld_egl_ready || !bld_glReadPixels) return;
 
@@ -471,13 +494,38 @@ static void bld_egl_swap_and_send(void) {
     bld_frames_sent++;
     if (bld_frames_sent == 1 || bld_frames_sent == 2 || bld_frames_sent == 5 || (bld_frames_sent % 10 == 0)) {
         size_t non_black = 0;
+        uint8_t mr = 0, mg = 0, mb = 0, ma = 0;
         size_t px_count = (size_t)bld_w * (size_t)bld_h;
         for (size_t i = 0; i < px_count; i += 16) {
             const uint8_t* p = bld_frame_buf + i * 4u;
+            if (p[0] > mr) mr = p[0];
+            if (p[1] > mg) mg = p[1];
+            if (p[2] > mb) mb = p[2];
+            if (p[3] > ma) ma = p[3];
             if (p[0] > 4 || p[1] > 4 || p[2] > 4) non_black++;
         }
-        fprintf(stderr, "[bld-egl] Frame #%d sent (%dx%d, sampledNonBlack=%zu, fbo=%d, err=0x%x)\n",
-                bld_frames_sent, bld_w, bld_h, non_black, cur_fbo, gl_err);
+        fprintf(stderr, "[bld-egl] Frame #%d (%dx%d) nonBlk=%zu px0=(%u,%u,%u,%u) max=(%u,%u,%u,%u) fbo=%d err=0x%x\n",
+                bld_frames_sent, bld_w, bld_h, non_black,
+                bld_frame_buf[0], bld_frame_buf[1], bld_frame_buf[2], bld_frame_buf[3],
+                mr, mg, mb, ma, cur_fbo, gl_err);
+        if ((bld_frames_sent == 5 || bld_frames_sent == 10) && bld_last_nonzero_fbo != 0 && bld_glBindFramebuffer && bld_glReadPixels) {
+            static uint8_t fbo_probe[128 * 128 * 4];
+            memset(fbo_probe, 0, sizeof(fbo_probe));
+            bld_glBindFramebuffer(0x8D40u, (unsigned int)bld_last_nonzero_fbo);
+            bld_glReadPixels(0, 0, 128, 128, 0x1908u, 0x1401u, fbo_probe);
+            unsigned int ferr = bld_glGetError ? bld_glGetError() : 0;
+            bld_glBindFramebuffer(0x8D40u, (unsigned int)cur_fbo);
+            uint8_t fr = 0, fg = 0, fb = 0, fa = 0;
+            for (size_t k = 0; k < 128 * 128; k += 4) {
+                const uint8_t* q = fbo_probe + k * 4u;
+                if (q[0] > fr) fr = q[0];
+                if (q[1] > fg) fg = q[1];
+                if (q[2] > fb) fb = q[2];
+                if (q[3] > fa) fa = q[3];
+            }
+            fprintf(stderr, "[bld-xray] FBO#%d 128x128 max=(%u,%u,%u,%u) err=0x%x\n",
+                    bld_last_nonzero_fbo, fr, fg, fb, fa, ferr);
+        }
         fflush(stderr);
     }
 }
@@ -568,28 +616,38 @@ for cpath in sorted(glob.glob(os.path.join(glx_dir, "*.c"))):
 print(f"Total GLX string functions wrapped: {glx_wrapped}")
 
 stat_hooks = {
-    "gl4es_glClear": "bld_cnt_clear",
-    "gl4es_glDrawElements": "bld_cnt_draw",
-    "gl4es_glDrawArrays": "bld_cnt_draw",
-    "gl4es_glDrawRangeElements": "bld_cnt_draw",
-    "gl4es_glCompileShader": "bld_cnt_shader",
-    "gl4es_glLinkProgram": "bld_cnt_link",
-    "gl4es_glTexImage2D": "bld_cnt_tex",
+    "gl4es_glClear": ("bld_cnt_clear", "Clear"),
+    "gl4es_glDrawElements": ("bld_cnt_draw", "DrawElements"),
+    "gl4es_glDrawArrays": ("bld_cnt_draw", "DrawArrays"),
+    "gl4es_glDrawRangeElements": ("bld_cnt_draw", "DrawRangeElements"),
+    "gl4es_glCompileShader": ("bld_cnt_shader", None),
+    "gl4es_glLinkProgram": ("bld_cnt_link", None),
+    "gl4es_glTexImage2D": ("bld_cnt_tex", None),
+    "gl4es_glBlitFramebuffer": (None, "BlitFBO"),
 }
 hooked = set()
 for cpath in sorted(glob.glob(os.path.join(gl_dir, "*.c"))):
     with open(cpath, "r", encoding="utf-8", errors="ignore") as f:
         cs = f.read()
     changed = False
-    for fn, var in stat_hooks.items():
+    for fn, (var, trace_tag) in stat_hooks.items():
         if fn in hooked:
             continue
         m = re.search(r'(void\s+(?:APIENTRY_GL4ES\s+)?' + re.escape(fn) + r'\s*\([^)]*\)\s*\{)', cs)
-        if m and var not in cs[m.start():m.end()+80]:
-            cs = cs[:m.start()] + f"extern volatile unsigned long {var};\n" + m.group(1) + f"\n    {var}++;\n" + cs[m.end():]
-            hooked.add(fn)
-            changed = True
-            print(f"Hooked {fn} -> {var} in {os.path.basename(cpath)}")
+        if m:
+            decls = ""
+            body = ""
+            if var and var not in cs[m.start():m.end()+80]:
+                decls += f"extern volatile unsigned long {var};\n"
+                body += f"\n    {var}++;"
+            if trace_tag and "bld_trace_event" not in cs[m.start():m.end()+120]:
+                decls += "extern void bld_trace_event(const char* tag);\n"
+                body += f'\n    bld_trace_event("{trace_tag}");'
+            if body:
+                cs = cs[:m.start()] + decls + m.group(1) + body + "\n" + cs[m.end():]
+                hooked.add(fn)
+                changed = True
+                print(f"Hooked {fn} -> var={var} trace={trace_tag} in {os.path.basename(cpath)}")
     if changed:
         with open(cpath, "w", encoding="utf-8", newline="\n") as f:
             f.write(cs)
