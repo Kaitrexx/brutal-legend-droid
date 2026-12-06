@@ -17,6 +17,7 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <pthread.h>
 
 typedef unsigned long snd_pcm_uframes_t;
 typedef long snd_pcm_sframes_t;
@@ -39,6 +40,13 @@ typedef struct {
     int audio_tried;
     int16_t* conv_buf;
     size_t conv_cap;
+    pthread_mutex_t lock;
+    uint64_t stat_writes;
+    uint64_t stat_avail;
+    uint64_t stat_wait;
+    uint64_t stat_delay;
+    uint64_t last_stat_ns;
+    int last_peak;
 } bld_pcm_t;
 
 typedef struct {
@@ -159,6 +167,7 @@ int snd_pcm_open(bld_pcm_t** pcmp, const char* name, int stream, int mode) {
     p->state = 0;
     p->audio_fd = -1;
     p->audio_tried = 0;
+    pthread_mutex_init(&p->lock, NULL);
     *pcmp = p;
     fprintf(stderr, "[bld-alsa] snd_pcm_open(%s) OK\n", name ? name : "default");
     fflush(stderr);
@@ -170,6 +179,7 @@ int snd_pcm_close(bld_pcm_t* pcm) {
     if (pcm->audio_fd >= 0) close(pcm->audio_fd);
     free(pcm->conv_buf);
     free(pcm->mmap_buf);
+    pthread_mutex_destroy(&pcm->lock);
     free(pcm);
     return 0;
 }
@@ -252,6 +262,7 @@ static uint64_t played_frames(bld_pcm_t* pcm) {
 
 snd_pcm_sframes_t snd_pcm_avail_update(bld_pcm_t* pcm) {
     if (!pcm) return -EINVAL;
+    pcm->stat_avail++;
     if (pcm->state < 3) return (snd_pcm_sframes_t)pcm->buffer_size;
     uint64_t played = played_frames(pcm);
     uint64_t buffered = (pcm->frames_written > played) ? (pcm->frames_written - played) : 0;
@@ -265,6 +276,7 @@ snd_pcm_sframes_t snd_pcm_avail(bld_pcm_t* pcm) {
 
 int snd_pcm_delay(bld_pcm_t* pcm, snd_pcm_sframes_t* delayp) {
     if (!pcm || !delayp) return -EINVAL;
+    pcm->stat_delay++;
     uint64_t played = played_frames(pcm);
     *delayp = (pcm->frames_written > played) ? (snd_pcm_sframes_t)(pcm->frames_written - played) : 0;
     return 0;
@@ -272,6 +284,7 @@ int snd_pcm_delay(bld_pcm_t* pcm, snd_pcm_sframes_t* delayp) {
 
 int snd_pcm_wait(bld_pcm_t* pcm, int timeout) {
     if (!pcm) return -EINVAL;
+    pcm->stat_wait++;
     snd_pcm_sframes_t av = snd_pcm_avail_update(pcm);
     if (av >= (snd_pcm_sframes_t)pcm->period_size) return 1;
     int sleep_ms = 10;
@@ -317,8 +330,10 @@ static void bld_audio_connect(bld_pcm_t* pcm) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     struct timeval tv;
+    int sndbuf = 32768;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
     tv.tv_sec = 0;
-    tv.tv_usec = 100000; /* 100ms send timeout so FMOD thread can NEVER deadlock */
+    tv.tv_usec = 500000; /* 500ms send timeout so FMOD thread can NEVER deadlock */
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     struct sockaddr_in addr;
@@ -381,6 +396,15 @@ static void bld_audio_push(bld_pcm_t* pcm, const void* buffer, snd_pcm_uframes_t
         out_ptr = pcm->conv_buf;
     }
 
+    {
+        const int16_t* sp = (const int16_t*)out_ptr;
+        int pk = 0;
+        for (size_t i = 0; i < samples; i += 8) {
+            int v = sp[i] < 0 ? -sp[i] : sp[i];
+            if (v > pk) pk = v;
+        }
+        if (pk > pcm->last_peak) pcm->last_peak = pk;
+    }
     if (bld_send_all(pcm->audio_fd, &out_bytes, sizeof(out_bytes)) != 0 ||
         bld_send_all(pcm->audio_fd, out_ptr, out_bytes) != 0) {
         close(pcm->audio_fd);
@@ -401,6 +425,9 @@ snd_pcm_sframes_t snd_pcm_writei(bld_pcm_t* pcm, const void* buffer, snd_pcm_ufr
                 pcm->rate, pcm->channels, pcm->format, (unsigned long)pcm->period_size, (unsigned long)size);
         fflush(stderr);
     }
+    pthread_mutex_lock(&pcm->lock);
+    pcm->stat_writes++;
+    uint64_t t_now = now_ns();
     uint64_t played = played_frames(pcm);
     if (played > pcm->frames_written + pcm->buffer_size) {
         /* Resync monotonic clock after pause/init gap so FMOD never spins */
@@ -408,14 +435,28 @@ snd_pcm_sframes_t snd_pcm_writei(bld_pcm_t* pcm, const void* buffer, snd_pcm_ufr
     }
     bld_audio_push(pcm, buffer, size);
     pcm->frames_written += size;
-    if (pcm->audio_fd < 0) {
-        if (pcm->frames_written > played + pcm->buffer_size) {
-            uint64_t excess = pcm->frames_written - (played + pcm->buffer_size);
-            uint64_t sleep_us = (excess * 1000000ULL) / (pcm->rate ? pcm->rate : 48000u);
-            if (sleep_us > 50000ULL) sleep_us = 50000ULL;
-            if (sleep_us > 0) usleep((useconds_t)sleep_us);
-        }
+
+    /* ALWAYS pace to real-time so FMOD never floods TCP buffer or inflates delay */
+    uint64_t sleep_us = 0;
+    if (pcm->frames_written > played + pcm->buffer_size) {
+        uint64_t excess = pcm->frames_written - (played + pcm->buffer_size);
+        sleep_us = (excess * 1000000ULL) / (pcm->rate ? pcm->rate : 48000u);
+        if (sleep_us > 40000ULL) sleep_us = 40000ULL;
     }
+    if (!pcm->last_stat_ns) pcm->last_stat_ns = t_now;
+    if (t_now - pcm->last_stat_ns >= 5000000000ULL) {
+        pcm->last_stat_ns = t_now;
+        fprintf(stderr, "[bld-alsa-stat] writes=%llu avail=%llu wait=%llu delay=%llu fd=%d peak=%d\n",
+                (unsigned long long)pcm->stat_writes,
+                (unsigned long long)pcm->stat_avail,
+                (unsigned long long)pcm->stat_wait,
+                (unsigned long long)pcm->stat_delay,
+                pcm->audio_fd, pcm->last_peak);
+        fflush(stderr);
+        pcm->last_peak = 0;
+    }
+    pthread_mutex_unlock(&pcm->lock);
+    if (sleep_us > 0) usleep((useconds_t)sleep_us);
     return (snd_pcm_sframes_t)size;
 }
 
