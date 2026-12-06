@@ -1,9 +1,12 @@
 package com.kaitrexx.brutallegend
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -30,14 +33,14 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Tam ekranlı Hardware GPU SurfaceView + VirGL/Box64 + Virtual Gamepad + Real FPS (Mərhələ 4A). */
+/** Tam ekranlı Hardware GPU SurfaceView + VirGL/Box64 + Tam Multi-Touch Virtual Gamepad (Mərhələ 4D). */
 class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
+    private lateinit var touchOverlay: TouchControllerView
     private lateinit var hudText: TextView
     private lateinit var logOverlayScroll: ScrollView
     private lateinit var logOverlayText: TextView
-    private lateinit var gamepadOverlay: FrameLayout
     private lateinit var box64Runner: Box64Runner
     private val audioServer = AudioServer()
 
@@ -53,13 +56,6 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var inputSockPath: String = ""
     private var logWriter: BufferedWriter? = null
     private val logLock = Any()
-
-    private var lastTouchX = 0f
-    private var lastTouchY = 0f
-    private var lookPointerId = -1
-    private var accumLookX = 0f
-    private var accumLookY = 0f
-    private var lastLookSendMs = 0L
     private val recentLogs = ArrayDeque<String>(120)
 
     @SuppressLint("ClickableViewAccessibility")
@@ -80,58 +76,6 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
-        // Ekranda barmaq sürüşdürmə = kamera (mouse look, 20ms birləşdirilmiş, gecikməsiz)
-        surfaceView.setOnTouchListener { _, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                    if (lookPointerId == -1) {
-                        val idx = ev.actionIndex
-                        lookPointerId = ev.getPointerId(idx)
-                        lastTouchX = ev.getX(idx)
-                        lastTouchY = ev.getY(idx)
-                        accumLookX = 0f
-                        accumLookY = 0f
-                        lastLookSendMs = 0L
-                    }
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (lookPointerId != -1) {
-                        val idx = ev.findPointerIndex(lookPointerId)
-                        if (idx >= 0) {
-                            val nx = ev.getX(idx)
-                            val ny = ev.getY(idx)
-                            accumLookX += (nx - lastTouchX) * 2.2f
-                            accumLookY += (ny - lastTouchY) * 2.2f
-                            lastTouchX = nx
-                            lastTouchY = ny
-                            val now = System.currentTimeMillis()
-                            if (now - lastLookSendMs >= 20L) {
-                                val dx = accumLookX.toInt()
-                                val dy = accumLookY.toInt()
-                                if (dx != 0 || dy != 0) {
-                                    sendInput(EVT_MOUSE_REL, dx, dy)
-                                    accumLookX -= dx
-                                    accumLookY -= dy
-                                    lastLookSendMs = now
-                                }
-                            }
-                        }
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
-                    val idx = ev.actionIndex
-                    if (ev.actionMasked == MotionEvent.ACTION_CANCEL || ev.getPointerId(idx) == lookPointerId) {
-                        val dx = accumLookX.toInt()
-                        val dy = accumLookY.toInt()
-                        if (dx != 0 || dy != 0) sendInput(EVT_MOUSE_REL, dx, dy)
-                        accumLookX = 0f
-                        accumLookY = 0f
-                        lookPointerId = -1
-                    }
-                }
-            }
-            true
-        }
         root.addView(
             surfaceView,
             FrameLayout.LayoutParams(
@@ -140,10 +84,12 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
         )
 
-        // Virtual toxunma idarəetmə qatı
-        gamepadOverlay = buildGamepadOverlay()
+        // Vahid tam multi-touch qatı: eyni anda bir neçə düymə + kamera sürüşdürmə (sıfır bloklama!)
+        touchOverlay = TouchControllerView(this) { type, code, value ->
+            sendInput(type, code, value)
+        }
         root.addView(
-            gamepadOverlay,
+            touchOverlay,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -167,8 +113,8 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             text = "Pad"
             textSize = 11f
             setOnClickListener {
-                gamepadOverlay.visibility =
-                    if (gamepadOverlay.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                touchOverlay.showButtons = !touchOverlay.showButtons
+                touchOverlay.invalidate()
             }
         }
 
@@ -230,114 +176,6 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         enableImmersiveMode()
         openAutoLogFile()
         appendGameLog("GameActivity açıldı (rejim=$graphicsMode, autoLog=$autoLogEnabled)")
-    }
-
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun makePadKey(
-        label: String,
-        scancode: Int,
-        isMouseBtn: Boolean = false,
-        bgColor: Int = 0x66222222,
-        wDp: Int = 56,
-        hDp: Int = 48
-    ): TextView {
-        val bgNormal = GradientDrawable().apply {
-            setColor(bgColor)
-            cornerRadius = dp(12).toFloat()
-            setStroke(dp(1), 0x88FFFFFF.toInt())
-        }
-        val bgPressed = GradientDrawable().apply {
-            setColor(0xAAFF5522.toInt())
-            cornerRadius = dp(12).toFloat()
-            setStroke(dp(2), 0xFFFFFFFF.toInt())
-        }
-        return TextView(this).apply {
-            text = label
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = bgNormal
-            layoutParams = LinearLayout.LayoutParams(dp(wDp), dp(hDp)).apply {
-                setMargins(dp(4), dp(4), dp(4), dp(4))
-            }
-            setOnTouchListener { v, ev ->
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.background = bgPressed
-                        if (isMouseBtn) sendInput(EVT_MOUSE_BTN_DOWN, scancode, 0)
-                        else sendInput(EVT_KEY_DOWN, scancode, 0)
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v.background = bgNormal
-                        if (isMouseBtn) sendInput(EVT_MOUSE_BTN_UP, scancode, 0)
-                        else sendInput(EVT_KEY_UP, scancode, 0)
-                    }
-                }
-                true
-            }
-        }
-    }
-
-    private fun buildGamepadOverlay(): FrameLayout {
-        val overlay = FrameLayout(this)
-
-        // Sol tərəf: WASD / Hərəkət & Menyu D-Pad
-        val leftCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(14), 0, 0, dp(18))
-        }
-        val rowTop = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        rowTop.addView(makePadKey("W ↑", SC_W))
-        val rowMid = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        rowMid.addView(makePadKey("A ←", SC_A))
-        rowMid.addView(makePadKey("S ↓", SC_S))
-        rowMid.addView(makePadKey("D →", SC_D))
-        val rowLow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        rowLow.addView(makePadKey("SHIFT", SC_LSHIFT, wDp = 82, hDp = 40))
-        rowLow.addView(makePadKey("ESC", SC_ESCAPE, bgColor = 0x77552222, wDp = 64, hDp = 40))
-        leftCol.addView(rowTop)
-        leftCol.addView(rowMid)
-        leftCol.addView(rowLow)
-
-        overlay.addView(
-            leftCol,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.START
-            )
-        )
-
-        // Sağ tərəf: Enter (Skip/OK), Space (Tullan), Balta (LMB), Gitara (RMB), E (Fəaliyyət)
-        val rightCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
-            setPadding(0, 0, dp(14), dp(18))
-        }
-        val actTop = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
-        actTop.addView(makePadKey("E", SC_E, bgColor = 0x77334466))
-        actTop.addView(makePadKey("ENTER", SC_RETURN, bgColor = 0x88226633.toInt(), wDp = 76))
-        val actBot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
-        actBot.addView(makePadKey("BALTA", 1, isMouseBtn = true, bgColor = 0x88772222.toInt(), wDp = 68))
-        actBot.addView(makePadKey("GİTARA", 3, isMouseBtn = true, bgColor = 0x88664411.toInt(), wDp = 72))
-        actBot.addView(makePadKey("SPACE", SC_SPACE, bgColor = 0x77224466, wDp = 72))
-        rightCol.addView(actTop)
-        rightCol.addView(actBot)
-
-        overlay.addView(
-            rightCol,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.END
-            )
-        )
-
-        return overlay
     }
 
     private fun sendInput(type: Int, code: Int, value: Int) {
@@ -503,7 +341,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val extra = mutableMapOf(
             "BLD_GPU_SOCK" to sockPath,
             "BLD_INPUT_SOCK" to inputSockPath,
-            "BLD_READBACK_WIDTH" to "512",
+            "BLD_READBACK_WIDTH" to "1024",
             "BLD_GRAPHICS_MODE" to graphicsMode,
             "BLD_WIDTH" to surfaceView.width.coerceAtLeast(640).toString(),
             "BLD_HEIGHT" to surfaceView.height.coerceAtLeast(360).toString()
@@ -544,11 +382,248 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         box64Runner.stop { msg -> appendGameLog(msg) }
         audioServer.stop()
         rendering.set(false)
-        try {
-            renderThread?.join(1000)
-        } catch (_: InterruptedException) {
-        }
+        renderThread?.join(1500)
         renderThread = null
+    }
+
+    /** Eyni anda sınırsız barmaqla düymə + kamera sürüşdürməni dəstəkləyən vahid toxunma qatı. */
+    private class TouchControllerView(
+        context: Context,
+        private val onEvent: (type: Int, code: Int, value: Int) -> Unit
+    ) : View(context) {
+
+        private data class PadBtn(
+            val label: String,
+            val code: Int,
+            val isMouse: Boolean,
+            val isDpad: Boolean,
+            val color: Int,
+            val rect: RectF = RectF(),
+            var holdCount: Int = 0
+        )
+
+        var showButtons: Boolean = true
+
+        private val density = resources.displayMetrics.density
+        private fun dp(v: Float): Float = v * density
+
+        private val buttons = listOf(
+            PadBtn("W ↑", SC_W, false, true, 0x66222222),
+            PadBtn("A ←", SC_A, false, true, 0x66222222),
+            PadBtn("S ↓", SC_S, false, true, 0x66222222),
+            PadBtn("D →", SC_D, false, true, 0x66222222),
+            PadBtn("SHIFT", SC_LSHIFT, false, false, 0x66222222),
+            PadBtn("ESC", SC_ESCAPE, false, false, 0x77552222),
+            PadBtn("E", SC_E, false, false, 0x77334466),
+            PadBtn("ENTER", SC_RETURN, false, false, 0x88226633.toInt()),
+            PadBtn("BALTA", 1, true, false, 0x88772222.toInt()),
+            PadBtn("GİTARA", 3, true, false, 0x88664411.toInt()),
+            PadBtn("SPACE", SC_SPACE, false, false, 0x77224466)
+        )
+
+        // pointerId -> button index (0..buttons.lastIndex) və ya -1 (kamera sürüşdürmə)
+        private val pointerMap = HashMap<Int, Int>()
+        private val lookLastX = HashMap<Int, Float>()
+        private val lookLastY = HashMap<Int, Float>()
+        private var accumDx = 0f
+        private var accumDy = 0f
+        private var lastLookFlushMs = 0L
+
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1.5f)
+        }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = dp(12f)
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            val fw = w.toFloat()
+            val fh = h.toFloat()
+            val gap = dp(8f)
+            val kw = dp(58f)
+            val kh = dp(50f)
+            val padL = dp(16f)
+            val padR = dp(16f)
+            val padB = dp(18f)
+
+            // Sol D-Pad + SHIFT/ESC
+            val lowH = dp(42f)
+            val yLow = fh - padB - lowH
+            val yMid = yLow - gap - kh
+            val yTop = yMid - gap - kh
+
+            // A, S, D
+            buttons[1].rect.set(padL, yMid, padL + kw, yMid + kh)
+            buttons[2].rect.set(padL + kw + gap, yMid, padL + 2 * kw + gap, yMid + kh)
+            buttons[3].rect.set(padL + 2 * (kw + gap), yMid, padL + 3 * kw + 2 * gap, yMid + kh)
+            // W (S-in üstündə)
+            buttons[0].rect.set(padL + kw + gap, yTop, padL + 2 * kw + gap, yTop + kh)
+            // SHIFT & ESC
+            val shW = dp(86f)
+            val escW = dp(68f)
+            buttons[4].rect.set(padL + dp(6f), yLow, padL + dp(6f) + shW, yLow + lowH)
+            buttons[5].rect.set(padL + dp(6f) + shW + gap, yLow, padL + dp(6f) + shW + gap + escW, yLow + lowH)
+
+            // Sağ fəaliyyət düymələri
+            val spW = dp(74f)
+            val gtW = dp(74f)
+            val blW = dp(70f)
+            val entW = dp(78f)
+            val eW = dp(58f)
+
+            val yBotR = fh - padB - kh
+            val yTopR = yBotR - gap - kh
+
+            val xSpace = fw - padR - spW
+            val xGit = xSpace - gap - gtW
+            val xBalta = xGit - gap - blW
+            buttons[10].rect.set(xSpace, yBotR, xSpace + spW, yBotR + kh)
+            buttons[9].rect.set(xGit, yBotR, xGit + gtW, yBotR + kh)
+            buttons[8].rect.set(xBalta, yBotR, xBalta + blW, yBotR + kh)
+
+            val xEnt = fw - padR - entW
+            val xE = xEnt - gap - eW
+            buttons[7].rect.set(xEnt, yTopR, xEnt + entW, yTopR + kh)
+            buttons[6].rect.set(xE, yTopR, xE + eW, yTopR + kh)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            if (!showButtons) return
+            val r = dp(12f)
+            val fm = textPaint.fontMetrics
+            val textOffY = -(fm.ascent + fm.descent) * 0.5f
+            for (b in buttons) {
+                val pressed = b.holdCount > 0
+                fillPaint.color = if (pressed) 0xAAFF5522.toInt() else b.color
+                strokePaint.color = if (pressed) 0xFFFFFFFF.toInt() else 0x88FFFFFF.toInt()
+                canvas.drawRoundRect(b.rect, r, r, fillPaint)
+                canvas.drawRoundRect(b.rect, r, r, strokePaint)
+                canvas.drawText(b.label, b.rect.centerX(), b.rect.centerY() + textOffY, textPaint)
+            }
+        }
+
+        private fun hitTestButton(x: Float, y: Float, dpadOnly: Boolean = false): Int {
+            if (!showButtons) return -1
+            val slop = dp(6f)
+            for (i in buttons.indices) {
+                if (dpadOnly && !buttons[i].isDpad) continue
+                val rc = buttons[i].rect
+                if (x >= rc.left - slop && x <= rc.right + slop &&
+                    y >= rc.top - slop && y <= rc.bottom + slop) {
+                    return i
+                }
+            }
+            return -1
+        }
+
+        private fun pressButton(idx: Int) {
+            val b = buttons[idx]
+            if (b.holdCount == 0) {
+                onEvent(if (b.isMouse) EVT_MOUSE_BTN_DOWN else EVT_KEY_DOWN, b.code, 0)
+            }
+            b.holdCount++
+            invalidate()
+        }
+
+        private fun releaseButton(idx: Int) {
+            val b = buttons[idx]
+            if (b.holdCount > 0) {
+                b.holdCount--
+                if (b.holdCount == 0) {
+                    onEvent(if (b.isMouse) EVT_MOUSE_BTN_UP else EVT_KEY_UP, b.code, 0)
+                }
+                invalidate()
+            }
+        }
+
+        private fun flushLook(force: Boolean) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastLookFlushMs < 16L) return
+            val dx = accumDx.toInt()
+            val dy = accumDy.toInt()
+            if (dx != 0 || dy != 0) {
+                onEvent(EVT_MOUSE_REL, dx, dy)
+                accumDx -= dx
+                accumDy -= dy
+                lastLookFlushMs = now
+            }
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    val idx = ev.actionIndex
+                    val pid = ev.getPointerId(idx)
+                    val x = ev.getX(idx)
+                    val y = ev.getY(idx)
+                    val hit = hitTestButton(x, y)
+                    if (hit >= 0) {
+                        pointerMap[pid] = hit
+                        pressButton(hit)
+                    } else {
+                        pointerMap[pid] = -1
+                        lookLastX[pid] = x
+                        lookLastY[pid] = y
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    var movedLook = false
+                    for (i in 0 until ev.pointerCount) {
+                        val pid = ev.getPointerId(i)
+                        val target = pointerMap[pid] ?: continue
+                        val x = ev.getX(i)
+                        val y = ev.getY(i)
+                        if (target == -1) {
+                            val lx = lookLastX[pid] ?: x
+                            val ly = lookLastY[pid] ?: y
+                            accumDx += (x - lx) * 2.4f
+                            accumDy += (y - ly) * 2.4f
+                            lookLastX[pid] = x
+                            lookLastY[pid] = y
+                            movedLook = true
+                        } else if (buttons[target].isDpad) {
+                            // Sol barmağı D-Pad üstündə sürüşdürəndə W/A/S/D arası rahat keçid
+                            val newHit = hitTestButton(x, y, dpadOnly = true)
+                            if (newHit >= 0 && newHit != target) {
+                                releaseButton(target)
+                                pointerMap[pid] = newHit
+                                pressButton(newHit)
+                            }
+                        }
+                    }
+                    if (movedLook) flushLook(false)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    val idx = ev.actionIndex
+                    val pid = ev.getPointerId(idx)
+                    val target = pointerMap.remove(pid)
+                    if (target != null && target >= 0) {
+                        releaseButton(target)
+                    } else if (target == -1) {
+                        lookLastX.remove(pid)
+                        lookLastY.remove(pid)
+                        flushLook(true)
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    for ((_, target) in pointerMap) {
+                        if (target >= 0) releaseButton(target)
+                    }
+                    pointerMap.clear()
+                    lookLastX.clear()
+                    lookLastY.clear()
+                    flushLook(true)
+                }
+            }
+            return true
+        }
     }
 
     companion object {
@@ -562,7 +637,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private const val EVT_MOUSE_BTN_DOWN = 4
         private const val EVT_MOUSE_BTN_UP = 5
 
-        // SDL2 Scancodes
+        // SDL2 USB HID scancodes
         private const val SC_A = 4
         private const val SC_D = 7
         private const val SC_E = 8

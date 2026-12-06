@@ -256,6 +256,7 @@ c_src = r'''
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -306,6 +307,11 @@ typedef void (*pfn_glRenderbufferStorage)(unsigned int, unsigned int, int, int);
 typedef void (*pfn_glFramebufferRenderbuffer)(unsigned int, unsigned int, unsigned int, unsigned int);
 typedef unsigned int (*pfn_glCheckFramebufferStatus)(unsigned int);
 typedef void (*pfn_glBlitFramebuffer)(int, int, int, int, int, int, int, int, unsigned int, unsigned int);
+typedef void (*pfn_glGenBuffers)(int, unsigned int*);
+typedef void (*pfn_glBindBuffer)(unsigned int, unsigned int);
+typedef void (*pfn_glBufferData)(unsigned int, ptrdiff_t, const void*, unsigned int);
+typedef void* (*pfn_glMapBuffer)(unsigned int, unsigned int);
+typedef unsigned char (*pfn_glUnmapBuffer)(unsigned int);
 
 static int bld_egl_ready = 0;
 static int bld_egl_in_progress = 0;
@@ -342,6 +348,111 @@ static pfn_glRenderbufferStorage bld_glRenderbufferStorage = NULL;
 static pfn_glFramebufferRenderbuffer bld_glFramebufferRenderbuffer = NULL;
 static pfn_glCheckFramebufferStatus bld_glCheckFramebufferStatus = NULL;
 static pfn_glBlitFramebuffer bld_glBlitFramebuffer = NULL;
+static pfn_glGenBuffers bld_glGenBuffers = NULL;
+static pfn_glBindBuffer bld_glBindBuffer = NULL;
+static pfn_glBufferData bld_glBufferData = NULL;
+static pfn_glMapBuffer bld_glMapBuffer = NULL;
+static pfn_glUnmapBuffer bld_glUnmapBuffer = NULL;
+
+static unsigned int bld_pbos[2] = { 0, 0 };
+static int bld_pbo_idx = 0;
+static int bld_pbo_primed = 0;
+static size_t bld_pbo_bytes = 0;
+static int bld_pbo_supported = -1;
+
+/* Async background socket sender (decouples IPC from game render thread) */
+static pthread_mutex_t bld_send_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t bld_send_cv = PTHREAD_COND_INITIALIZER;
+static uint8_t* bld_send_buf = NULL;
+static size_t bld_send_cap = 0;
+static size_t bld_send_bytes = 0;
+static int bld_send_w = 0;
+static int bld_send_h = 0;
+static int bld_send_ready = 0;
+static int bld_send_thread_started = 0;
+
+static void* bld_ipc_sender_thread(void* arg) {
+    (void)arg;
+    uint8_t* local_buf = NULL;
+    size_t local_cap = 0;
+    for (;;) {
+        size_t bytes = 0;
+        int w = 0, h = 0;
+        pthread_mutex_lock(&bld_send_mu);
+        while (!bld_send_ready) {
+            pthread_cond_wait(&bld_send_cv, &bld_send_mu);
+        }
+        bytes = bld_send_bytes;
+        w = bld_send_w;
+        h = bld_send_h;
+        if (bytes > local_cap) {
+            free(local_buf);
+            local_buf = (uint8_t*)malloc(bytes);
+            local_cap = local_buf ? bytes : 0;
+        }
+        if (local_buf && bld_send_buf && bytes > 0) {
+            memcpy(local_buf, bld_send_buf, bytes);
+        }
+        bld_send_ready = 0;
+        pthread_mutex_unlock(&bld_send_mu);
+
+        if (!local_buf || bytes == 0) continue;
+        const char* sock_path = getenv("BLD_GPU_SOCK");
+        if (!sock_path || !sock_path[0]) continue;
+        if (bld_sock_fd < 0) {
+            int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (fd >= 0) {
+                struct sockaddr_un addr;
+                memset(&addr, 0, sizeof(addr));
+                addr.sun_family = AF_UNIX;
+                strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+                if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
+                    bld_sock_fd = fd;
+                } else {
+                    close(fd);
+                }
+            }
+        }
+        if (bld_sock_fd < 0) continue;
+        uint32_t hdr[2] = { (uint32_t)w, (uint32_t)h };
+        if (send(bld_sock_fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(hdr)) {
+            close(bld_sock_fd); bld_sock_fd = -1; continue;
+        }
+        size_t sent = 0;
+        while (sent < bytes) {
+            ssize_t n = send(bld_sock_fd, local_buf + sent, bytes - sent, MSG_NOSIGNAL);
+            if (n <= 0) { close(bld_sock_fd); bld_sock_fd = -1; break; }
+            sent += (size_t)n;
+        }
+    }
+    return NULL;
+}
+
+static void bld_submit_frame_async(const uint8_t* pixels, int w, int h, size_t bytes) {
+    if (!pixels || bytes == 0) return;
+    pthread_mutex_lock(&bld_send_mu);
+    if (!bld_send_thread_started) {
+        bld_send_thread_started = 1;
+        pthread_t th;
+        if (pthread_create(&th, NULL, bld_ipc_sender_thread, NULL) == 0) {
+            pthread_detach(th);
+        }
+    }
+    if (bytes > bld_send_cap) {
+        free(bld_send_buf);
+        bld_send_buf = (uint8_t*)malloc(bytes);
+        bld_send_cap = bld_send_buf ? bytes : 0;
+    }
+    if (bld_send_buf) {
+        memcpy(bld_send_buf, pixels, bytes);
+        bld_send_bytes = bytes;
+        bld_send_w = w;
+        bld_send_h = h;
+        bld_send_ready = 1;
+        pthread_cond_signal(&bld_send_cv);
+    }
+    pthread_mutex_unlock(&bld_send_mu);
+}
 static unsigned int bld_scale_fbo = 0;
 static unsigned int bld_scale_rbo = 0;
 static int bld_scale_w = 0;
@@ -569,6 +680,11 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         bld_glFramebufferRenderbuffer = (pfn_glFramebufferRenderbuffer)bld_eglGetProcAddress("glFramebufferRenderbuffer");
         bld_glCheckFramebufferStatus = (pfn_glCheckFramebufferStatus)bld_eglGetProcAddress("glCheckFramebufferStatus");
         bld_glBlitFramebuffer = (pfn_glBlitFramebuffer)bld_eglGetProcAddress("glBlitFramebuffer");
+        bld_glGenBuffers = (pfn_glGenBuffers)bld_eglGetProcAddress("glGenBuffers");
+        bld_glBindBuffer = (pfn_glBindBuffer)bld_eglGetProcAddress("glBindBuffer");
+        bld_glBufferData = (pfn_glBufferData)bld_eglGetProcAddress("glBufferData");
+        bld_glMapBuffer = (pfn_glMapBuffer)bld_eglGetProcAddress("glMapBuffer");
+        bld_glUnmapBuffer = (pfn_glUnmapBuffer)bld_eglGetProcAddress("glUnmapBuffer");
 
         const char* ver = real_glGetString ? (const char*)real_glGetString(0x1F02u) : "?";
         const char* ren = real_glGetString ? (const char*)real_glGetString(0x1F01u) : "?";
@@ -673,7 +789,7 @@ static void bld_egl_swap_and_send(void) {
 
     int out_w = bld_w;
     int out_h = bld_h;
-    int max_w = 640;
+    int max_w = 800;
     const char* env_w = getenv("BLD_READBACK_WIDTH");
     if (env_w && env_w[0]) {
         int v = atoi(env_w);
@@ -692,71 +808,93 @@ static void bld_egl_swap_and_send(void) {
     }
 
     size_t bytes = (size_t)out_w * (size_t)out_h * 4u;
-    if (bytes > bld_frame_cap) {
-        free(bld_frame_buf);
-        bld_frame_buf = (uint8_t*)malloc(bytes);
-        bld_frame_cap = bld_frame_buf ? bytes : 0;
+    int prev_draw = 0, prev_read = 0, prev_pbo = 0;
+    if (bld_glGetIntegerv) {
+        bld_glGetIntegerv(0x8CA6u, &prev_draw);
+        bld_glGetIntegerv(0x8CAAu, &prev_read);
     }
 
-    int prev_draw = 0, prev_read = 0;
-    unsigned int gl_err = 0;
-    if (bld_frame_buf) {
-        if (bld_glGetIntegerv) {
-            bld_glGetIntegerv(0x8CA6u, &prev_draw);
-            bld_glGetIntegerv(0x8CAAu, &prev_read);
-        }
-        if (out_w != bld_w && bld_scale_fbo && bld_glBlitFramebuffer && bld_glBindFramebuffer) {
-            bld_glBindFramebuffer(0x8CA8u /* GL_READ_FRAMEBUFFER */, 0u);
-            bld_glBindFramebuffer(0x8CA9u /* GL_DRAW_FRAMEBUFFER */, bld_scale_fbo);
-            bld_glBlitFramebuffer(0, 0, bld_w, bld_h, 0, 0, out_w, out_h, 0x00004000u /* GL_COLOR_BUFFER_BIT */, 0x2601u /* GL_LINEAR */);
-            bld_glBindFramebuffer(0x8CA8u /* GL_READ_FRAMEBUFFER */, bld_scale_fbo);
-            bld_glReadPixels(0, 0, out_w, out_h, 0x1908u, 0x1401u, bld_frame_buf);
-            bld_glBindFramebuffer(0x8CA9u, (unsigned int)prev_draw);
-            bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
-        } else {
-            if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, 0u);
-            bld_glReadPixels(0, 0, bld_w, bld_h, 0x1908u, 0x1401u, bld_frame_buf);
-            if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
-        }
+    int use_scale = (out_w != bld_w && bld_scale_fbo && bld_glBlitFramebuffer && bld_glBindFramebuffer);
+    if (use_scale) {
+        bld_glBindFramebuffer(0x8CA8u /* GL_READ_FRAMEBUFFER */, 0u);
+        bld_glBindFramebuffer(0x8CA9u /* GL_DRAW_FRAMEBUFFER */, bld_scale_fbo);
+        bld_glBlitFramebuffer(0, 0, bld_w, bld_h, 0, 0, out_w, out_h, 0x00004000u, 0x2601u);
+        bld_glBindFramebuffer(0x8CA8u /* GL_READ_FRAMEBUFFER */, bld_scale_fbo);
+    } else if (prev_read != 0 && bld_glBindFramebuffer) {
+        bld_glBindFramebuffer(0x8CA8u, 0u);
     }
 
-    if (bld_eglSwapBuffers) bld_eglSwapBuffers(bld_egl_dpy, bld_egl_surf);
-
-    if (!bld_frame_buf) return;
-    const char* sock_path = getenv("BLD_GPU_SOCK");
-    if (!sock_path || !sock_path[0]) return;
-
-    if (bld_sock_fd < 0) {
-        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd >= 0) {
-            struct sockaddr_un addr;
-            memset(&addr, 0, sizeof(addr));
-            addr.sun_family = AF_UNIX;
-            strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
-            if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
-                bld_sock_fd = fd;
-            } else {
-                close(fd);
+    int did_pbo = 0;
+    if (bld_pbo_supported != 0 && bld_glGenBuffers && bld_glBindBuffer &&
+        bld_glBufferData && bld_glMapBuffer && bld_glUnmapBuffer) {
+        if (bld_glGetIntegerv) bld_glGetIntegerv(0x88EDu /* GL_PIXEL_PACK_BUFFER_BINDING */, &prev_pbo);
+        if (!bld_pbos[0]) {
+            bld_glGenBuffers(2, bld_pbos);
+            bld_pbo_bytes = 0;
+            bld_pbo_primed = 0;
+        }
+        if (bld_pbos[0] && bld_pbos[1]) {
+            if (bld_pbo_bytes != bytes) {
+                for (int i = 0; i < 2; i++) {
+                    bld_glBindBuffer(0x88EBu /* GL_PIXEL_PACK_BUFFER */, bld_pbos[i]);
+                    bld_glBufferData(0x88EBu, (ptrdiff_t)bytes, NULL, 0x88E1u /* GL_STREAM_READ */);
+                }
+                bld_pbo_bytes = bytes;
+                bld_pbo_primed = 0;
             }
+            int cur = bld_pbo_idx;
+            int nxt = cur ^ 1;
+            /* Start async DMA readback for current frame into pbo[cur] */
+            bld_glBindBuffer(0x88EBu, bld_pbos[cur]);
+            bld_glReadPixels(0, 0, out_w, out_h, 0x1908u, 0x1401u, (void*)0);
+
+            /* Map previous frame from pbo[nxt] (already finished on GPU) */
+            if (bld_pbo_primed) {
+                bld_glBindBuffer(0x88EBu, bld_pbos[nxt]);
+                void* mapped = bld_glMapBuffer(0x88EBu, 0x88B8u /* GL_READ_ONLY */);
+                if (mapped) {
+                    bld_submit_frame_async((const uint8_t*)mapped, out_w, out_h, bytes);
+                    bld_glUnmapBuffer(0x88EBu);
+                    did_pbo = 1;
+                    bld_pbo_supported = 1;
+                } else {
+                    bld_pbo_supported = 0;
+                }
+            } else {
+                bld_pbo_primed = 1;
+                did_pbo = 1;
+            }
+            bld_pbo_idx = nxt;
+            bld_glBindBuffer(0x88EBu, (unsigned int)prev_pbo);
         }
     }
-    if (bld_sock_fd < 0) return;
 
-    uint32_t hdr[2] = { (uint32_t)out_w, (uint32_t)out_h };
-    if (send(bld_sock_fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(hdr)) {
-        close(bld_sock_fd); bld_sock_fd = -1; return;
+    if (!did_pbo) {
+        if (bytes > bld_frame_cap) {
+            free(bld_frame_buf);
+            bld_frame_buf = (uint8_t*)malloc(bytes);
+            bld_frame_cap = bld_frame_buf ? bytes : 0;
+        }
+        if (bld_frame_buf) {
+            bld_glReadPixels(0, 0, out_w, out_h, 0x1908u, 0x1401u, bld_frame_buf);
+            bld_submit_frame_async(bld_frame_buf, out_w, out_h, bytes);
+        }
     }
-    size_t sent = 0;
-    while (sent < bytes) {
-        ssize_t n = send(bld_sock_fd, bld_frame_buf + sent, bytes - sent, MSG_NOSIGNAL);
-        if (n <= 0) { close(bld_sock_fd); bld_sock_fd = -1; return; }
-        sent += (size_t)n;
+
+    if (use_scale) {
+        bld_glBindFramebuffer(0x8CA9u, (unsigned int)prev_draw);
+        bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
+    } else if (prev_read != 0 && bld_glBindFramebuffer) {
+        bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
     }
+
+    if (bld_glFlush) bld_glFlush();
+
     bld_frames_sent++;
     if (bld_frames_sent == 1 || bld_frames_sent == 2 || bld_frames_sent == 20 || (bld_frames_sent % 100 == 0)) {
-        if (bld_glGetError) gl_err = bld_glGetError();
-        fprintf(stderr, "[bld-gl] Frame #%d sent (%dx%d -> %dx%d, err=0x%x)\n",
-                bld_frames_sent, bld_w, bld_h, out_w, out_h, gl_err);
+        fprintf(stderr, "[bld-gl] Frame #%d sent (%dx%d -> %dx%d, pbo=%d)
+",
+                bld_frames_sent, bld_w, bld_h, out_w, out_h, bld_pbo_supported == 1 ? 1 : 0);
         fflush(stderr);
     }
 }
@@ -787,29 +925,18 @@ void glClear(unsigned int mask) {
     if (real_glClear) real_glClear(mask);
 }
 
-static void bld_track_draw_fbo(void) {
-    if (bld_glGetIntegerv) {
-        int fbo = 0;
-        bld_glGetIntegerv(0x8CA6u, &fbo);
-        if (fbo != 0) bld_last_nonzero_fbo = fbo;
-    }
-}
-
 void glDrawArrays(unsigned int mode, int first, int count) {
     bld_cnt_draw++;
-    bld_track_draw_fbo();
     if (real_glDrawArrays) real_glDrawArrays(mode, first, count);
 }
 
 void glDrawElements(unsigned int mode, int count, unsigned int type, const void* indices) {
     bld_cnt_draw++;
-    bld_track_draw_fbo();
     if (real_glDrawElements) real_glDrawElements(mode, count, type, indices);
 }
 
 void glDrawRangeElements(unsigned int mode, unsigned int start, unsigned int end, int count, unsigned int type, const void* indices) {
     bld_cnt_draw++;
-    bld_track_draw_fbo();
     if (real_glDrawRangeElements) real_glDrawRangeElements(mode, start, end, count, type, indices);
 }
 

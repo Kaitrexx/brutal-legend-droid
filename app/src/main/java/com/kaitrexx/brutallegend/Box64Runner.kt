@@ -254,6 +254,13 @@ class Box64Runner(private val ctx: Context) {
         val x86Dir = File(ctx.filesDir, "x86lib")
         val mesaDir = File(ctx.filesDir, "mesa")
         val homeDir = File(ctx.filesDir, "home").apply { mkdirs() }
+        // Force 1024x768 & vsync=false in screen.dat (removes 4:3 pillarboxes)
+        try {
+            val cfgDir = File(homeDir, ".local/share/doublefine/brutallegend").apply { mkdirs() }
+            val screenDat = File(cfgDir, "screen.dat")
+            screenDat.writeText("fullscreen = true\nwidth = 1024\nheight = 768\nrefreshrate = 60\nvsync = false\n")
+        } catch (_: Throwable) {
+        }
         val tmpDir = File(ctx.filesDir, "tmp").apply { mkdirs() }
 
         // Start native Android Hardware VirGL server (Mali-G52 / Adreno GLES 3.2), fallback to softpipe if unavailable
@@ -275,8 +282,8 @@ class Box64Runner(private val ctx: Context) {
             "BOX64_DYNAREC_CALLRET" to "1",
             "BOX64_DYNAREC_X87DOUBLE" to "0",
             "BOX64_DYNAREC_WAIT" to "0",
-            "BLD_GAME_W" to "800",
-            "BLD_GAME_H" to "450",
+            "BLD_GAME_W" to "1024",
+            "BLD_GAME_H" to "768",
             "BOX64_BOX32" to "1",
             "BOX64_ALLOWMISSINGLIBS" to "1",
             "BOX64_EMULATED_LIBS" to "libSDL2-2.0.so.0",
