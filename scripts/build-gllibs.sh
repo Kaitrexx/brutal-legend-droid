@@ -15,7 +15,9 @@ fi
 
 # Patch gl4es/src/gl + gl4es/src/glx with:
 # - ARM64 native Mesa EGL Pbuffer + BLD_GPU_SOCK frame sender (glFinish + glReadPixels BEFORE eglSwapBuffers!)
+# - Multi-threaded EGL context release (BLD_HINT_RELEASE_CONTEXT)
 # - Low-32-bit string pool for glGetString*, glXGetClientString, glXQueryServerString, glXQueryExtensionsString
+# - 5-second [bld-stat] heartbeat + stall thread/fd inspector
 python3 - "$WORK_DIR/gl4es/src" << 'PYEOF'
 import glob, os, re, sys
 
@@ -28,21 +30,21 @@ with open(hint_path, "r", encoding="utf-8") as f:
 
 if "BLD_HINT_INIT_CONTEXT" not in src:
     bridge = r'''
+#include <dirent.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <pthread.h>
-#include <time.h>
-#include <dirent.h>
 
-#define BLD_HINT_INIT_CONTEXT 0xB1D00001u
-#define BLD_HINT_SWAP_BUFFERS 0xB1D00002u
+#define BLD_HINT_INIT_CONTEXT    0xB1D00001u
+#define BLD_HINT_SWAP_BUFFERS    0xB1D00002u
 #define BLD_HINT_RELEASE_CONTEXT 0xB1D00003u
 
 extern void initialize_gl4es(void);
@@ -83,11 +85,12 @@ static int bld_sock_fd = -1;
 static uint8_t* bld_frame_buf = NULL;
 static size_t bld_frame_cap = 0;
 static int bld_frames_sent = 0;
+
 volatile unsigned long bld_cnt_clear = 0;
 volatile unsigned long bld_cnt_draw = 0;
 volatile unsigned long bld_cnt_shader = 0;
-volatile unsigned long bld_cnt_tex = 0;
 volatile unsigned long bld_cnt_link = 0;
+volatile unsigned long bld_cnt_tex = 0;
 static int bld_stat_started = 0;
 
 static void bld_dump_stall_info(void) {
@@ -390,7 +393,6 @@ void bld_egl_ensure_init(void) {
 static void bld_egl_swap_and_send(void) {
     if (!bld_egl_ready || !bld_glReadPixels) return;
 
-    /* Flush & finish GL4ES + GLES2 BEFORE reading pixels and BEFORE eglSwapBuffers! */
     gl4es_glFinish();
     if (bld_glFinish) bld_glFinish();
     else if (bld_glFlush) bld_glFlush();
@@ -516,7 +518,6 @@ for cpath in sorted(glob.glob(os.path.join(gl_dir, "*.c"))):
 
 assert patched_getstr, "gl4es_glGetString not found in gl4es/src/gl/*.c!"
 
-# Also wrap GLX string-returning functions (glXGetClientString, glXQueryServerString, glXQueryExtensionsString)
 glx_targets = (
     "gl4es_glXGetClientString", "glXGetClientString",
     "gl4es_glXQueryServerString", "glXQueryServerString",
@@ -538,7 +539,6 @@ for cpath in sorted(glob.glob(os.path.join(glx_dir, "*.c"))):
             f.write(cs)
 print(f"Total GLX string functions wrapped: {glx_wrapped}")
 
-# Instrument GL activity counters for 5-second [bld-stat] heartbeat
 stat_hooks = {
     "gl4es_glClear": "bld_cnt_clear",
     "gl4es_glDrawElements": "bld_cnt_draw",
@@ -599,5 +599,12 @@ aarch64-linux-gnu-gcc -O2 -shared -fPIC \
   "$ROOT_DIR/scripts/glu_shim.c" -lm \
   -o "$OUT_DIR/libGLU.so.1"
 aarch64-linux-gnu-strip "$OUT_DIR/libGLU.so.1" || true
+
+# 3) ALSA real-time PCM clock shim -> libasound.so.2 (ARM64 glibc, wrapped natively by Box32)
+aarch64-linux-gnu-gcc -O2 -shared -fPIC \
+  -Wl,-soname,libasound.so.2 \
+  "$ROOT_DIR/scripts/asound_shim.c" \
+  -o "$OUT_DIR/libasound.so.2"
+aarch64-linux-gnu-strip "$OUT_DIR/libasound.so.2" || true
 
 ls -lh "$OUT_DIR"

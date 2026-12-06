@@ -1,0 +1,508 @@
+/*
+ * Minimal real-time ALSA (libasound.so.2) PCM clock shim for Brutal Legend Droid.
+ * Allows FMODEx 4.42 (via Box32 wrappedasound) to initialize ALSA cleanly and drives
+ * a real-time CLOCK_MONOTONIC audio clock so Bink cutscenes (DF_Logo.bik) and FMOD
+ * events advance smoothly instead of stalling on missing audio output.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef unsigned long snd_pcm_uframes_t;
+typedef long snd_pcm_sframes_t;
+
+typedef struct {
+    unsigned int rate;
+    unsigned int channels;
+    int format;
+    int access;
+    snd_pcm_uframes_t period_size;
+    snd_pcm_uframes_t buffer_size;
+    unsigned int periods;
+    int state; /* 0=OPEN, 1=SETUP, 2=PREPARED, 3=RUNNING, 4=XRUN, 5=DRAINING, 6=PAUSED */
+    uint64_t start_ns;
+    uint64_t frames_written;
+    int logged_write;
+    uint8_t* mmap_buf;
+    size_t mmap_bytes;
+} bld_pcm_t;
+
+typedef struct {
+    unsigned int rate;
+    unsigned int channels;
+    int format;
+    int access;
+    snd_pcm_uframes_t period_size;
+    snd_pcm_uframes_t buffer_size;
+    unsigned int periods;
+} bld_hw_params_t;
+
+typedef struct {
+    snd_pcm_uframes_t avail_min;
+    snd_pcm_uframes_t start_threshold;
+    snd_pcm_uframes_t stop_threshold;
+    snd_pcm_uframes_t silence_threshold;
+    snd_pcm_uframes_t silence_size;
+    snd_pcm_uframes_t boundary;
+} bld_sw_params_t;
+
+typedef struct {
+    void* addr;
+    unsigned int first;
+    unsigned int step;
+} snd_pcm_channel_area_t;
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int fmt_bytes(int fmt) {
+    switch (fmt) {
+        case 0: case 1: return 1; /* S8, U8 */
+        case 2: case 3: case 4: case 5: return 2; /* S16/U16 */
+        case 6: case 7: case 8: case 9: return 3; /* S24/U24 */
+        case 10: case 11: case 12: case 13: case 14: case 15: return 4; /* S32/U32/FLOAT */
+        default: return 2;
+    }
+}
+
+const char* snd_asoundlib_version(void) { return "1.2.10"; }
+
+const char* snd_strerror(int errnum) {
+    if (errnum == 0) return "Success";
+    return strerror(errnum < 0 ? -errnum : errnum);
+}
+
+int snd_lib_error_set_handler(void* handler) {
+    (void)handler;
+    return 0;
+}
+
+int snd_config_update_free_global(void) { return 0; }
+
+int snd_card_next(int* card) {
+    if (!card) return -EINVAL;
+    if (*card < 0) *card = 0;
+    else *card = -1;
+    return 0;
+}
+
+int snd_card_get_name(int card, char** name) {
+    if (card != 0 || !name) return -ENODEV;
+    *name = strdup("BLD Android Audio");
+    return 0;
+}
+
+int snd_card_get_longname(int card, char** name) {
+    return snd_card_get_name(card, name);
+}
+
+int snd_device_name_hint(int card, const char* iface, void*** hints) {
+    (void)card;
+    if (!hints) return -EINVAL;
+    if (iface && strcmp(iface, "pcm") != 0) {
+        void** arr = (void**)calloc(1, sizeof(void*));
+        *hints = arr;
+        return 0;
+    }
+    void** arr = (void**)calloc(2, sizeof(void*));
+    arr[0] = strdup("NAMEdefault|DESCBLD Android Default Audio|IOIDOutput");
+    *hints = arr;
+    return 0;
+}
+
+char* snd_device_name_get_hint(const void* hint, const char* id) {
+    (void)hint;
+    if (!id) return NULL;
+    if (strcmp(id, "NAME") == 0) return strdup("default");
+    if (strcmp(id, "DESC") == 0) return strdup("BLD Android Default Audio");
+    if (strcmp(id, "IOID") == 0) return strdup("Output");
+    return NULL;
+}
+
+int snd_device_name_free_hint(void** hints) {
+    if (!hints) return 0;
+    for (int i = 0; hints[i]; i++) free(hints[i]);
+    free(hints);
+    return 0;
+}
+
+int snd_pcm_open(bld_pcm_t** pcmp, const char* name, int stream, int mode) {
+    (void)mode;
+    if (!pcmp) return -EINVAL;
+    if (stream != 0) return -ENODEV; /* Playback only */
+    bld_pcm_t* p = (bld_pcm_t*)calloc(1, sizeof(bld_pcm_t));
+    if (!p) return -ENOMEM;
+    p->rate = 48000;
+    p->channels = 2;
+    p->format = 2; /* SND_PCM_FORMAT_S16_LE */
+    p->access = 3; /* RW_INTERLEAVED */
+    p->period_size = 1024;
+    p->periods = 4;
+    p->buffer_size = 4096;
+    p->state = 0;
+    *pcmp = p;
+    fprintf(stderr, "[bld-alsa] snd_pcm_open(%s) OK\n", name ? name : "default");
+    fflush(stderr);
+    return 0;
+}
+
+int snd_pcm_close(bld_pcm_t* pcm) {
+    if (!pcm) return 0;
+    free(pcm->mmap_buf);
+    free(pcm);
+    return 0;
+}
+
+const char* snd_pcm_name(bld_pcm_t* pcm) {
+    (void)pcm;
+    return "default";
+}
+
+int snd_pcm_nonblock(bld_pcm_t* pcm, int nonblock) {
+    (void)pcm; (void)nonblock;
+    return 0;
+}
+
+int snd_pcm_prepare(bld_pcm_t* pcm) {
+    if (!pcm) return -EINVAL;
+    pcm->state = 2; /* PREPARED */
+    pcm->start_ns = now_ns();
+    pcm->frames_written = 0;
+    return 0;
+}
+
+int snd_pcm_start(bld_pcm_t* pcm) {
+    if (!pcm) return -EINVAL;
+    pcm->state = 3; /* RUNNING */
+    if (!pcm->start_ns) pcm->start_ns = now_ns();
+    return 0;
+}
+
+int snd_pcm_drop(bld_pcm_t* pcm) {
+    if (!pcm) return -EINVAL;
+    pcm->state = 1;
+    return 0;
+}
+
+int snd_pcm_drain(bld_pcm_t* pcm) {
+    if (!pcm) return -EINVAL;
+    pcm->state = 1;
+    return 0;
+}
+
+int snd_pcm_reset(bld_pcm_t* pcm) {
+    if (!pcm) return -EINVAL;
+    pcm->start_ns = now_ns();
+    pcm->frames_written = 0;
+    return 0;
+}
+
+int snd_pcm_pause(bld_pcm_t* pcm, int enable) {
+    if (!pcm) return -EINVAL;
+    pcm->state = enable ? 6 : 3;
+    return 0;
+}
+
+int snd_pcm_resume(bld_pcm_t* pcm) {
+    if (!pcm) return -EINVAL;
+    pcm->state = 3;
+    return 0;
+}
+
+int snd_pcm_state(bld_pcm_t* pcm) {
+    return pcm ? pcm->state : 0;
+}
+
+int snd_pcm_recover(bld_pcm_t* pcm, int err, int silent) {
+    (void)silent;
+    if (!pcm) return err;
+    if (err == -EPIPE || err == -ESTRPIPE || err == -EINTR) {
+        snd_pcm_prepare(pcm);
+        return 0;
+    }
+    return err;
+}
+
+static uint64_t played_frames(bld_pcm_t* pcm) {
+    if (!pcm || !pcm->start_ns || pcm->rate == 0) return 0;
+    uint64_t dt = now_ns() - pcm->start_ns;
+    return (dt * (uint64_t)pcm->rate) / 1000000000ULL;
+}
+
+snd_pcm_sframes_t snd_pcm_avail_update(bld_pcm_t* pcm) {
+    if (!pcm) return -EINVAL;
+    if (pcm->state < 3) return (snd_pcm_sframes_t)pcm->buffer_size;
+    uint64_t played = played_frames(pcm);
+    uint64_t buffered = (pcm->frames_written > played) ? (pcm->frames_written - played) : 0;
+    if (buffered >= pcm->buffer_size) return 0;
+    return (snd_pcm_sframes_t)(pcm->buffer_size - buffered);
+}
+
+snd_pcm_sframes_t snd_pcm_avail(bld_pcm_t* pcm) {
+    return snd_pcm_avail_update(pcm);
+}
+
+int snd_pcm_delay(bld_pcm_t* pcm, snd_pcm_sframes_t* delayp) {
+    if (!pcm || !delayp) return -EINVAL;
+    uint64_t played = played_frames(pcm);
+    *delayp = (pcm->frames_written > played) ? (snd_pcm_sframes_t)(pcm->frames_written - played) : 0;
+    return 0;
+}
+
+int snd_pcm_wait(bld_pcm_t* pcm, int timeout) {
+    if (!pcm) return -EINVAL;
+    snd_pcm_sframes_t av = snd_pcm_avail_update(pcm);
+    if (av >= (snd_pcm_sframes_t)pcm->period_size) return 1;
+    int sleep_ms = 10;
+    if (pcm->rate > 0 && pcm->period_size > 0) {
+        sleep_ms = (int)((pcm->period_size * 1000ULL) / pcm->rate);
+        if (sleep_ms < 2) sleep_ms = 2;
+        if (sleep_ms > 50) sleep_ms = 50;
+    }
+    if (timeout >= 0 && sleep_ms > timeout) sleep_ms = timeout;
+    if (sleep_ms > 0) usleep((useconds_t)sleep_ms * 1000u);
+    return 1;
+}
+
+snd_pcm_sframes_t snd_pcm_writei(bld_pcm_t* pcm, const void* buffer, snd_pcm_uframes_t size) {
+    (void)buffer;
+    if (!pcm) return -EINVAL;
+    if (pcm->state < 3) {
+        pcm->state = 3;
+        pcm->start_ns = now_ns();
+        pcm->frames_written = 0;
+    }
+    if (!pcm->logged_write) {
+        pcm->logged_write = 1;
+        fprintf(stderr, "[bld-alsa] Audio clock running (%u Hz, %u ch, period=%lu, write=%lu)\n",
+                pcm->rate, pcm->channels, (unsigned long)pcm->period_size, (unsigned long)size);
+        fflush(stderr);
+    }
+    pcm->frames_written += size;
+    uint64_t played = played_frames(pcm);
+    if (pcm->frames_written > played + pcm->buffer_size) {
+        uint64_t excess = pcm->frames_written - (played + pcm->buffer_size);
+        uint64_t sleep_us = (excess * 1000000ULL) / (pcm->rate ? pcm->rate : 48000u);
+        if (sleep_us > 100000ULL) sleep_us = 100000ULL;
+        if (sleep_us > 0) usleep((useconds_t)sleep_us);
+    }
+    return (snd_pcm_sframes_t)size;
+}
+
+snd_pcm_sframes_t snd_pcm_writen(bld_pcm_t* pcm, void** bufs, snd_pcm_uframes_t size) {
+    (void)bufs;
+    return snd_pcm_writei(pcm, NULL, size);
+}
+
+int snd_pcm_mmap_begin(bld_pcm_t* pcm, const snd_pcm_channel_area_t** areas,
+                       snd_pcm_uframes_t* offset, snd_pcm_uframes_t* frames) {
+    if (!pcm || !areas || !offset || !frames) return -EINVAL;
+    size_t fb = (size_t)fmt_bytes(pcm->format) * (size_t)(pcm->channels ? pcm->channels : 2);
+    size_t need = (size_t)pcm->buffer_size * fb;
+    if (need > pcm->mmap_bytes) {
+        free(pcm->mmap_buf);
+        pcm->mmap_buf = (uint8_t*)calloc(1, need);
+        pcm->mmap_bytes = pcm->mmap_buf ? need : 0;
+    }
+    static snd_pcm_channel_area_t s_areas[8];
+    unsigned int ch = pcm->channels ? pcm->channels : 2;
+    if (ch > 8) ch = 8;
+    unsigned int bits = (unsigned int)fmt_bytes(pcm->format) * 8u;
+    for (unsigned int i = 0; i < ch; i++) {
+        s_areas[i].addr = pcm->mmap_buf;
+        s_areas[i].first = i * bits;
+        s_areas[i].step = ch * bits;
+    }
+    *areas = s_areas;
+    *offset = 0;
+    if (*frames > pcm->period_size) *frames = pcm->period_size;
+    return 0;
+}
+
+snd_pcm_sframes_t snd_pcm_mmap_commit(bld_pcm_t* pcm, snd_pcm_uframes_t offset, snd_pcm_uframes_t frames) {
+    (void)offset;
+    return snd_pcm_writei(pcm, NULL, frames);
+}
+
+/* HW params */
+size_t snd_pcm_hw_params_sizeof(void) { return sizeof(bld_hw_params_t); }
+
+int snd_pcm_hw_params_malloc(bld_hw_params_t** ptr) {
+    if (!ptr) return -EINVAL;
+    *ptr = (bld_hw_params_t*)calloc(1, sizeof(bld_hw_params_t));
+    return *ptr ? 0 : -ENOMEM;
+}
+
+void snd_pcm_hw_params_free(bld_hw_params_t* obj) { free(obj); }
+
+int snd_pcm_hw_params_any(bld_pcm_t* pcm, bld_hw_params_t* params) {
+    if (!pcm || !params) return -EINVAL;
+    params->rate = pcm->rate;
+    params->channels = pcm->channels;
+    params->format = pcm->format;
+    params->access = pcm->access;
+    params->period_size = pcm->period_size;
+    params->buffer_size = pcm->buffer_size;
+    params->periods = pcm->periods;
+    return 0;
+}
+
+int snd_pcm_hw_params_set_access(bld_pcm_t* pcm, bld_hw_params_t* params, int access) {
+    (void)pcm; if (params) params->access = access; return 0;
+}
+int snd_pcm_hw_params_set_format(bld_pcm_t* pcm, bld_hw_params_t* params, int format) {
+    (void)pcm; if (params) params->format = format; return 0;
+}
+int snd_pcm_hw_params_test_format(bld_pcm_t* pcm, bld_hw_params_t* params, int format) {
+    (void)pcm; (void)params; (void)format; return 0;
+}
+int snd_pcm_hw_params_set_channels(bld_pcm_t* pcm, bld_hw_params_t* params, unsigned int val) {
+    (void)pcm; if (params && val > 0) params->channels = val; return 0;
+}
+int snd_pcm_hw_params_set_channels_near(bld_pcm_t* pcm, bld_hw_params_t* params, unsigned int* val) {
+    (void)pcm; if (params && val && *val > 0) params->channels = *val; return 0;
+}
+int snd_pcm_hw_params_get_channels(const bld_hw_params_t* params, unsigned int* val) {
+    if (val) *val = params ? params->channels : 2; return 0;
+}
+int snd_pcm_hw_params_get_channels_max(const bld_hw_params_t* params, unsigned int* val) {
+    (void)params; if (val) *val = 8; return 0;
+}
+int snd_pcm_hw_params_get_channels_min(const bld_hw_params_t* params, unsigned int* val) {
+    (void)params; if (val) *val = 1; return 0;
+}
+int snd_pcm_hw_params_set_rate(bld_pcm_t* pcm, bld_hw_params_t* params, unsigned int val, int dir) {
+    (void)pcm; (void)dir; if (params && val > 0) params->rate = val; return 0;
+}
+int snd_pcm_hw_params_set_rate_near(bld_pcm_t* pcm, bld_hw_params_t* params, unsigned int* val, int* dir) {
+    (void)pcm; (void)dir; if (params && val && *val > 0) params->rate = *val; return 0;
+}
+int snd_pcm_hw_params_set_rate_resample(bld_pcm_t* pcm, bld_hw_params_t* params, unsigned int val) {
+    (void)pcm; (void)params; (void)val; return 0;
+}
+int snd_pcm_hw_params_get_rate(const bld_hw_params_t* params, unsigned int* val, int* dir) {
+    if (val) *val = params ? params->rate : 48000;
+    if (dir) *dir = 0;
+    return 0;
+}
+int snd_pcm_hw_params_set_period_size(bld_pcm_t* pcm, bld_hw_params_t* params, snd_pcm_uframes_t val, int dir) {
+    (void)pcm; (void)dir; if (params && val > 0) params->period_size = val; return 0;
+}
+int snd_pcm_hw_params_set_period_size_near(bld_pcm_t* pcm, bld_hw_params_t* params, snd_pcm_uframes_t* val, int* dir) {
+    (void)pcm; (void)dir; if (params && val && *val > 0) params->period_size = *val; return 0;
+}
+int snd_pcm_hw_params_get_period_size(const bld_hw_params_t* params, snd_pcm_uframes_t* val, int* dir) {
+    if (val) *val = params ? params->period_size : 1024;
+    if (dir) *dir = 0;
+    return 0;
+}
+int snd_pcm_hw_params_set_periods(bld_pcm_t* pcm, bld_hw_params_t* params, unsigned int val, int dir) {
+    (void)pcm; (void)dir; if (params && val > 0) { params->periods = val; params->buffer_size = params->period_size * val; } return 0;
+}
+int snd_pcm_hw_params_set_periods_near(bld_pcm_t* pcm, bld_hw_params_t* params, unsigned int* val, int* dir) {
+    (void)pcm; (void)dir; if (params && val && *val > 0) { params->periods = *val; params->buffer_size = params->period_size * (*val); } return 0;
+}
+int snd_pcm_hw_params_get_periods(const bld_hw_params_t* params, unsigned int* val, int* dir) {
+    if (val) *val = params ? params->periods : 4;
+    if (dir) *dir = 0;
+    return 0;
+}
+int snd_pcm_hw_params_set_buffer_size(bld_pcm_t* pcm, bld_hw_params_t* params, snd_pcm_uframes_t val) {
+    (void)pcm; if (params && val > 0) params->buffer_size = val; return 0;
+}
+int snd_pcm_hw_params_set_buffer_size_near(bld_pcm_t* pcm, bld_hw_params_t* params, snd_pcm_uframes_t* val) {
+    (void)pcm; if (params && val && *val > 0) params->buffer_size = *val; return 0;
+}
+int snd_pcm_hw_params_get_buffer_size(const bld_hw_params_t* params, snd_pcm_uframes_t* val) {
+    if (val) *val = params ? params->buffer_size : 4096; return 0;
+}
+int snd_pcm_hw_params_set_buffer_time_near(bld_pcm_t* pcm, bld_hw_params_t* params, unsigned int* val, int* dir) {
+    (void)pcm; (void)dir;
+    if (params && val && *val > 0) {
+        params->buffer_size = (snd_pcm_uframes_t)(((uint64_t)(*val) * params->rate) / 1000000ULL);
+        if (params->buffer_size < 1024) params->buffer_size = 1024;
+    }
+    return 0;
+}
+int snd_pcm_hw_params_set_period_time_near(bld_pcm_t* pcm, bld_hw_params_t* params, unsigned int* val, int* dir) {
+    (void)pcm; (void)dir;
+    if (params && val && *val > 0) {
+        params->period_size = (snd_pcm_uframes_t)(((uint64_t)(*val) * params->rate) / 1000000ULL);
+        if (params->period_size < 256) params->period_size = 256;
+    }
+    return 0;
+}
+int snd_pcm_hw_params_can_pause(const bld_hw_params_t* params) { (void)params; return 1; }
+
+int snd_pcm_hw_params(bld_pcm_t* pcm, bld_hw_params_t* params) {
+    if (!pcm || !params) return -EINVAL;
+    if (params->rate > 0) pcm->rate = params->rate;
+    if (params->channels > 0) pcm->channels = params->channels;
+    pcm->format = params->format;
+    pcm->access = params->access;
+    if (params->period_size > 0) pcm->period_size = params->period_size;
+    if (params->buffer_size > 0) pcm->buffer_size = params->buffer_size;
+    if (params->periods > 0) pcm->periods = params->periods;
+    pcm->state = 2; /* PREPARED */
+    return 0;
+}
+
+/* SW params */
+size_t snd_pcm_sw_params_sizeof(void) { return sizeof(bld_sw_params_t); }
+int snd_pcm_sw_params_malloc(bld_sw_params_t** ptr) {
+    if (!ptr) return -EINVAL;
+    *ptr = (bld_sw_params_t*)calloc(1, sizeof(bld_sw_params_t));
+    return *ptr ? 0 : -ENOMEM;
+}
+void snd_pcm_sw_params_free(bld_sw_params_t* obj) { free(obj); }
+int snd_pcm_sw_params_current(bld_pcm_t* pcm, bld_sw_params_t* params) {
+    if (!pcm || !params) return -EINVAL;
+    params->avail_min = pcm->period_size;
+    params->start_threshold = pcm->period_size;
+    params->stop_threshold = pcm->buffer_size;
+    params->boundary = 0x40000000UL;
+    return 0;
+}
+int snd_pcm_sw_params_set_avail_min(bld_pcm_t* pcm, bld_sw_params_t* params, snd_pcm_uframes_t val) {
+    (void)pcm; if (params) params->avail_min = val; return 0;
+}
+int snd_pcm_sw_params_set_start_threshold(bld_pcm_t* pcm, bld_sw_params_t* params, snd_pcm_uframes_t val) {
+    (void)pcm; if (params) params->start_threshold = val; return 0;
+}
+int snd_pcm_sw_params_set_stop_threshold(bld_pcm_t* pcm, bld_sw_params_t* params, snd_pcm_uframes_t val) {
+    (void)pcm; if (params) params->stop_threshold = val; return 0;
+}
+int snd_pcm_sw_params_get_boundary(const bld_sw_params_t* params, snd_pcm_uframes_t* val) {
+    if (val) *val = (params && params->boundary) ? params->boundary : 0x40000000UL;
+    return 0;
+}
+int snd_pcm_sw_params(bld_pcm_t* pcm, bld_sw_params_t* params) {
+    (void)pcm; (void)params; return 0;
+}
+
+/* Format / frame helpers */
+int snd_pcm_format_width(int format) { return fmt_bytes(format) * 8; }
+int snd_pcm_format_physical_width(int format) { return fmt_bytes(format) * 8; }
+ssize_t snd_pcm_frames_to_bytes(bld_pcm_t* pcm, snd_pcm_sframes_t frames) {
+    int ch = (pcm && pcm->channels) ? (int)pcm->channels : 2;
+    int fb = pcm ? fmt_bytes(pcm->format) : 2;
+    return (ssize_t)(frames * ch * fb);
+}
+snd_pcm_sframes_t snd_pcm_bytes_to_frames(bld_pcm_t* pcm, ssize_t bytes) {
+    int ch = (pcm && pcm->channels) ? (int)pcm->channels : 2;
+    int fb = pcm ? fmt_bytes(pcm->format) : 2;
+    int d = ch * fb;
+    return d > 0 ? (snd_pcm_sframes_t)(bytes / d) : 0;
+}
+int snd_pcm_format_set_silence(int format, void* buf, unsigned int samples) {
+    if (buf && samples > 0) memset(buf, 0, (size_t)samples * (size_t)fmt_bytes(format));
+    return 0;
+}
