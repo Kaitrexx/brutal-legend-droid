@@ -70,6 +70,45 @@
                     android:textColor="@color/text" />
             </RadioGroup>
 
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="@string/fps_limit_title"
+                android:textColor="@color/text"
+                android:textStyle="bold" />
+
+            <RadioGroup
+                android:id="@+id/fpsLimitGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <RadioButton
+                    android:id="@+id/fps30"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="10dp"
+                    android:checked="true"
+                    android:text="@string/fps_30"
+                    android:textColor="@color/text" />
+
+                <RadioButton
+                    android:id="@+id/fps60"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="10dp"
+                    android:text="@string/fps_60"
+                    android:textColor="@color/text" />
+
+                <RadioButton
+                    android:id="@+id/fpsUnlimited"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/fps_unlimited"
+                    android:textColor="@color/text" />
+            </RadioGroup>
+
             <CheckBox
                 android:id="@+id/logOnLaunchCheck"
                 android:layout_width="match_parent"

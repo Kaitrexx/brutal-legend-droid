@@ -16,4 +16,8 @@
     <string name="stop_process">Dayandır</string>
     <string name="open_game_screen">Oyunu başlat (Tam Ekran GPU)</string>
     <string name="log_on_launch">Oyuna girəndə avtomatik log yaz</string>
+    <string name="fps_limit_title">FPS Limiti</string>
+    <string name="fps_30">30 FPS</string>
+    <string name="fps_60">60 FPS</string>
+    <string name="fps_unlimited">Limitsiz</string>
 </resources>

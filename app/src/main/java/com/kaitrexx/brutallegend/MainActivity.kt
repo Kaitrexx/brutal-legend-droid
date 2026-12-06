@@ -68,12 +68,18 @@ class MainActivity : AppCompatActivity() {
 
         startNativeLogPipe()
         restoreGraphicsMode()
+        restoreFpsLimit()
         detectGraphics()
 
         binding.graphicsModeGroup.setOnCheckedChangeListener { _, checkedId ->
             prefs.graphicsMode = modeIndex(checkedId)
             log("Qrafika rejimi: ${selectedModeLabel()} (yadda saxlanıldı)")
             logAutoRecommendation()
+        }
+        binding.fpsLimitGroup.setOnCheckedChangeListener { _, checkedId ->
+            val lim = fpsFromRadioId(checkedId)
+            prefs.fpsLimit = lim
+            log("FPS limiti: ${if (lim > 0) "$lim FPS" else "Limitsiz"} (yadda saxlanıldı)")
         }
         binding.pickFolderButton.setOnClickListener { treePicker.launch(null) }
         binding.grantAccessButton.setOnClickListener { requestAllFilesAccess() }
@@ -88,6 +94,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(GameActivity.EXTRA_GRAPHICS_MODE, selectedModeLabel())
                 putExtra(GameActivity.EXTRA_GAME_DIR, prefs.posixPath)
                 putExtra(GameActivity.EXTRA_AUTO_LOG, prefs.logOnGameLaunch)
+                putExtra(GameActivity.EXTRA_FPS_LIMIT, prefs.fpsLimit)
             }
             startActivity(intent)
         }
@@ -223,6 +230,23 @@ class MainActivity : AppCompatActivity() {
         R.id.modeVulkan -> getString(R.string.mode_vulkan)
         R.id.modeGles -> getString(R.string.mode_gles)
         else -> getString(R.string.mode_auto)
+    }
+
+    private fun fpsFromRadioId(checkedId: Int): Int = when (checkedId) {
+        R.id.fps60 -> 60
+        R.id.fpsUnlimited -> 0
+        else -> 30
+    }
+
+    private fun restoreFpsLimit() {
+        val id = when (prefs.fpsLimit) {
+            60 -> R.id.fps60
+            0 -> R.id.fpsUnlimited
+            else -> R.id.fps30
+        }
+        binding.fpsLimitGroup.check(id)
+        val lim = prefs.fpsLimit
+        log("Yadda saxlanmış FPS limiti: ${if (lim > 0) "$lim FPS" else "Limitsiz"}")
     }
 
     // ---------------------------------------------------------------- storage access

@@ -23,10 +23,16 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_LOG_ON_LAUNCH, true)
         set(value) = sp.edit().putBoolean(KEY_LOG_ON_LAUNCH, value).apply()
 
+    /** 30 = 30 FPS lock, 60 = 60 FPS lock, 0 = Limitsiz */
+    var fpsLimit: Int
+        get() = sp.getInt(KEY_FPS_LIMIT, 30)
+        set(value) = sp.edit().putInt(KEY_FPS_LIMIT, value).apply()
+
     private companion object {
         const val KEY_MODE = "graphics_mode"
         const val KEY_TREE_URI = "game_tree_uri"
         const val KEY_POSIX_PATH = "game_posix_path"
         const val KEY_LOG_ON_LAUNCH = "log_on_game_launch"
+        const val KEY_FPS_LIMIT = "fps_limit"
     }
 }

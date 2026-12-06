@@ -53,6 +53,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var graphicsMode: String = "Auto"
     private var gameDirPath: String? = null
     private var autoLogEnabled: Boolean = true
+    private var fpsLimit: Int = 30
     private var inputSockPath: String = ""
     private var logWriter: BufferedWriter? = null
     private val logLock = Any()
@@ -67,6 +68,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         graphicsMode = intent.getStringExtra(EXTRA_GRAPHICS_MODE) ?: "Auto"
         gameDirPath = intent.getStringExtra(EXTRA_GAME_DIR)
         autoLogEnabled = intent.getBooleanExtra(EXTRA_AUTO_LOG, true)
+        fpsLimit = intent.getIntExtra(EXTRA_FPS_LIMIT, 30)
         val tmpDir = File(filesDir, "tmp").apply { mkdirs() }
         inputSockPath = File(tmpDir, "bld_input.sock").absolutePath
 
@@ -319,7 +321,8 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     val gameFpsStr = String.format(Locale.US, "%.1f", gameFps)
                     runOnUiThread {
                         if (!isFinishing) {
-                            hudText.text = "Game: $gameFpsStr FPS (UI: $uiFps) | $graphicsMode | $gpuInfoLine"
+                            val limTag = if (fpsLimit > 0) "/$fpsLimit" else ""
+                            hudText.text = "Game: $gameFpsStr$limTag FPS (UI: $uiFps) | $graphicsMode | $gpuInfoLine"
                         }
                     }
                 }
@@ -342,6 +345,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             "BLD_GPU_SOCK" to sockPath,
             "BLD_INPUT_SOCK" to inputSockPath,
             "BLD_READBACK_WIDTH" to "1024",
+            "BLD_FPS_LIMIT" to fpsLimit.toString(),
             "BLD_GRAPHICS_MODE" to graphicsMode,
             "BLD_WIDTH" to surfaceView.width.coerceAtLeast(640).toString(),
             "BLD_HEIGHT" to surfaceView.height.coerceAtLeast(360).toString()
@@ -630,6 +634,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         const val EXTRA_GRAPHICS_MODE = "graphics_mode"
         const val EXTRA_GAME_DIR = "game_dir"
         const val EXTRA_AUTO_LOG = "auto_log"
+        const val EXTRA_FPS_LIMIT = "fps_limit"
 
         private const val EVT_KEY_DOWN = 1
         private const val EVT_KEY_UP = 2

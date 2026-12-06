@@ -21,6 +21,8 @@ CUSTOM_SYMS = {
     "glHint", "glGetString", "glGetStringi",
     "glClear", "glDrawArrays", "glDrawElements", "glDrawRangeElements",
     "glCompileShader", "glLinkProgram", "glTexImage2D",
+    "glTexParameteri", "glTexParameterf",
+    "glBindFramebuffer", "glBindFramebufferEXT", "glFinish", "glEnable",
 }
 
 # Comprehensive OpenGL 1.1 - 3.3 + ARB/EXT symbol list for direct dlsym() / Box32 wrappedlibgl
@@ -317,6 +319,7 @@ typedef unsigned int (*pfn_glClientWaitSync)(void*, unsigned int, uint64_t);
 typedef void (*pfn_glDeleteSync)(void*);
 typedef void (*pfn_glTexParameteri)(unsigned int, unsigned int, int);
 typedef void (*pfn_glTexParameterf)(unsigned int, unsigned int, float);
+typedef void (*pfn_glEnable)(unsigned int);
 
 static int bld_egl_ready = 0;
 static int bld_egl_in_progress = 0;
@@ -363,6 +366,11 @@ static pfn_glClientWaitSync bld_glClientWaitSync = NULL;
 static pfn_glDeleteSync bld_glDeleteSync = NULL;
 static pfn_glTexParameteri real_glTexParameteri = NULL;
 static pfn_glTexParameterf real_glTexParameterf = NULL;
+static pfn_glEnable real_glEnable = NULL;
+static unsigned int bld_cur_draw_fbo = 0;
+static unsigned int bld_cur_read_fbo = 0;
+static int bld_fps_limit = -1;
+static uint64_t bld_pace_next_ns = 0;
 static unsigned int bld_zc_fbo = 0;
 static unsigned int bld_zc_rbo = 0;
 static void* bld_prev_sync = NULL;
@@ -751,6 +759,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         bld_glDeleteSync = (pfn_glDeleteSync)bld_eglGetProcAddress("glDeleteSync");
         real_glTexParameteri = (pfn_glTexParameteri)bld_eglGetProcAddress("glTexParameteri");
         real_glTexParameterf = (pfn_glTexParameterf)bld_eglGetProcAddress("glTexParameterf");
+        real_glEnable = (pfn_glEnable)bld_eglGetProcAddress("glEnable");
 
         const char* ver = real_glGetString ? (const char*)real_glGetString(0x1F02u) : "?";
         const char* ren = real_glGetString ? (const char*)real_glGetString(0x1F01u) : "?";
@@ -863,11 +872,9 @@ static void bld_egl_swap_and_send(void) {
         bld_zc_mode = (zc && zc[0] == '1') ? 1 : 0;
     }
     if (bld_zc_mode == 1) {
-        int prev_draw = 0, prev_read = 0;
-        if (bld_glGetIntegerv) {
-            bld_glGetIntegerv(0x8CA6u, &prev_draw);
-            bld_glGetIntegerv(0x8CAAu, &prev_read);
-        }
+        /* Tracked FBO bindings avoid 2x synchronous MESA_GLTHREAD glGetIntegerv stalls per frame! */
+        int prev_draw = (int)bld_cur_draw_fbo;
+        int prev_read = (int)bld_cur_read_fbo;
         if (!bld_zc_fbo && bld_glGenFramebuffers && bld_glGenRenderbuffers &&
             bld_glBindRenderbuffer && bld_glRenderbufferStorage &&
             bld_glFramebufferRenderbuffer && bld_glBindFramebuffer) {
@@ -900,8 +907,40 @@ static void bld_egl_swap_and_send(void) {
             if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
             if (bld_glFlush) bld_glFlush();
         }
+        uint64_t t_after_blit = bld_now_ns();
+        t_map_ns = t_after_blit - t_m0;
+
+        /* Precision FPS Lock Pacer (30 / 60 / 0=Unlimited via BLD_FPS_LIMIT) */
+        if (bld_fps_limit < 0) {
+            const char* fl = getenv("BLD_FPS_LIMIT");
+            int v = (fl && fl[0]) ? atoi(fl) : 0;
+            bld_fps_limit = (v >= 15 && v <= 240) ? v : 0;
+            if (bld_fps_limit > 0) {
+                fprintf(stderr, "[bld-gl] FPS Lock aktiv: %d FPS\n", bld_fps_limit);
+                fflush(stderr);
+            }
+        }
+        if (bld_fps_limit > 0) {
+            uint64_t target_ns = 1000000000ULL / (uint64_t)bld_fps_limit;
+            uint64_t now_ns = t_after_blit;
+            if (bld_pace_next_ns == 0 || now_ns > bld_pace_next_ns + target_ns) {
+                bld_pace_next_ns = now_ns + target_ns;
+            } else {
+                if (now_ns < bld_pace_next_ns) {
+                    if (bld_pace_next_ns - now_ns > 500000ULL) {
+                        uint64_t wake_ns = bld_pace_next_ns - 400000ULL;
+                        struct timespec ts_wake;
+                        ts_wake.tv_sec = (time_t)(wake_ns / 1000000000ULL);
+                        ts_wake.tv_nsec = (long)(wake_ns % 1000000000ULL);
+                        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts_wake, NULL);
+                    }
+                    while (bld_now_ns() < bld_pace_next_ns) { /* fine spin */ }
+                }
+                bld_pace_next_ns += target_ns;
+            }
+        }
+
         uint64_t t_end = bld_now_ns();
-        t_map_ns = t_end - t_m0;
         if (bld_prof_last_end_ns > 0) {
             bld_prof_sum_game_ns += (t_enter - bld_prof_last_end_ns);
             bld_prof_sum_map_ns += t_map_ns;
@@ -1115,6 +1154,35 @@ void glTexParameteri(unsigned int target, unsigned int pname, int param) {
     if (real_glTexParameteri) real_glTexParameteri(target, pname, param);
 }
 
+void glBindFramebuffer(unsigned int target, unsigned int framebuffer) {
+    if (target == 0x8D40u /* GL_FRAMEBUFFER */) {
+        bld_cur_draw_fbo = framebuffer;
+        bld_cur_read_fbo = framebuffer;
+    } else if (target == 0x8CA9u /* GL_DRAW_FRAMEBUFFER */) {
+        bld_cur_draw_fbo = framebuffer;
+    } else if (target == 0x8CA8u /* GL_READ_FRAMEBUFFER */) {
+        bld_cur_read_fbo = framebuffer;
+    }
+    if (bld_glBindFramebuffer) bld_glBindFramebuffer(target, framebuffer);
+}
+
+void glBindFramebufferEXT(unsigned int target, unsigned int framebuffer) {
+    glBindFramebuffer(target, framebuffer);
+}
+
+void glFinish(void) {
+    /* Non-blocking flush prevents guest mid-frame MESA_GLTHREAD + virpipe stalls */
+    if (bld_glFlush) bld_glFlush();
+}
+
+void glEnable(unsigned int cap) {
+    /* Skip heavy MSAA & smooth rasterization on Mali-G52 */
+    if (cap == 0x809Du /* GL_MULTISAMPLE */ || cap == 0x0B20u /* GL_LINE_SMOOTH */ || cap == 0x0B41u /* GL_POLYGON_SMOOTH */) {
+        return;
+    }
+    if (real_glEnable) real_glEnable(cap);
+}
+
 /* GLX compatibility stubs for SDL2 & Box32 */
 void* glXGetProcAddressARB(const unsigned char* procName) {
     if (!procName) return NULL;
@@ -1131,6 +1199,10 @@ void* glXGetProcAddressARB(const unsigned char* procName) {
     if (strcmp(name, "glTexImage2D") == 0) return (void*)glTexImage2D;
     if (strcmp(name, "glTexParameteri") == 0) return (void*)glTexParameteri;
     if (strcmp(name, "glTexParameterf") == 0) return (void*)glTexParameterf;
+    if (strcmp(name, "glBindFramebuffer") == 0) return (void*)glBindFramebuffer;
+    if (strcmp(name, "glBindFramebufferEXT") == 0) return (void*)glBindFramebufferEXT;
+    if (strcmp(name, "glFinish") == 0) return (void*)glFinish;
+    if (strcmp(name, "glEnable") == 0) return (void*)glEnable;
     bld_egl_ensure_init();
     if (bld_eglGetProcAddress) {
         void* p = bld_eglGetProcAddress(name);
