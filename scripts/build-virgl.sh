@@ -175,8 +175,7 @@ if "BLD_NONFATAL_EINVAL" not in blk:
         )
     assert new_blk != blk, "Could not patch return/break in failed to dispatch block!"
     dsrc = dsrc[:m.start()] + new_blk + dsrc[m.end():]
-    with open(dec_path, "w", encoding="utf-8", newline="
-") as f:
+    with open(dec_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(dsrc)
     print("Patched src/vrend_decode.c: non-fatal EINVAL on Mali GLES!")
 
@@ -191,8 +190,7 @@ if os.path.exists(vtest_path):
         vsrc,
     )
     if vsrc2 != vsrc:
-        with open(vtest_path, "w", encoding="utf-8", newline="
-") as f:
+        with open(vtest_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(vsrc2)
         print("Patched vtest/vtest_renderer.c: non-fatal EINVAL in vtest_submit_cmd!")
 PYEOF
