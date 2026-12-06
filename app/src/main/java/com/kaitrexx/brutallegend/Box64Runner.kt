@@ -40,7 +40,7 @@ class Box64Runner(private val ctx: Context) {
         }
     }
 
-    private fun startVirglServer(sockFile: File, ahbSockPath: String?, log: (String) -> Unit): Boolean {
+    private fun startVirglServer(sockFile: File, ahbSockPath: String?, enableVenus: Boolean, log: (String) -> Unit): Boolean {
         stopVirglServer(log)
         val nativeDir = File(ctx.applicationInfo.nativeLibraryDir)
         val virglBin = File(nativeDir, "libvirgl_test_server.so")
@@ -49,13 +49,16 @@ class Box64Runner(private val ctx: Context) {
             return false
         }
         if (sockFile.exists()) sockFile.delete()
-        val cmd = listOf(
+        val cmd = mutableListOf(
             virglBin.absolutePath,
             "--no-fork",
             "--use-egl-surfaceless",
             "--use-gles",
             "--socket-path=${sockFile.absolutePath}"
         )
+        if (enableVenus) {
+            cmd.add("--venus")
+        }
         log("[virgl] Başladılır: ${cmd.joinToString(" ")}")
         return try {
             val pb = ProcessBuilder(cmd)
@@ -268,9 +271,17 @@ class Box64Runner(private val ctx: Context) {
         }
         val tmpDir = File(ctx.filesDir, "tmp").apply { mkdirs() }
 
-        // Start native Android Hardware VirGL server (Mali-G52 / Adreno GLES 3.2), fallback to softpipe if unavailable
+        // Check if user selected Vulkan 1.1+ (Zink + Venus) vs Auto/GLES (VirGL GLES 3.2 Zero-Copy)
+        val reqMode = extraEnvOverrides["BLD_GRAPHICS_MODE"] ?: "Auto"
+        val hasVenusIcd = File(mesaDir, "libvulkan_virtio.so").exists() && File(mesaDir, "libvulkan.so.1").exists()
+        val wantVulkan = reqMode.contains("Vulkan", ignoreCase = true) && hasVenusIcd
+        if (reqMode.contains("Vulkan", ignoreCase = true) && !hasVenusIcd) {
+            log("[vulkan] libvulkan_virtio.so tapılmadı, VirGL GLES istifadə olunur.")
+        }
+
         val virglSock = File(tmpDir, ".virgl_test")
-        val useVirgl = startVirglServer(virglSock, extraEnvOverrides["BLD_GPU_SOCK"], log)
+        val useVirgl = startVirglServer(virglSock, extraEnvOverrides["BLD_GPU_SOCK"], wantVulkan, log)
+        val useVulkan = useVirgl && wantVulkan
 
         val env = linkedMapOf(
             "HOME" to homeDir.absolutePath,
@@ -291,6 +302,11 @@ class Box64Runner(private val ctx: Context) {
             "BOX64_DYNAREC_NATIVEFLAGS" to "1",
             "BOX64_DYNAREC_ALIGNED_ATOMICS" to "0",
             "BOX64_DYNAREC_VOLATILE_METADATA" to "1",
+            "BOX64_DYNAREC_DIRTY" to "1",
+            "BOX64_DYNAREC_PAUSE" to "1",
+            "BOX64_DYNAREC_DIV0" to "0",
+            "BOX64_RDTSC_1GHZ" to "1",
+            "BOX64_MAXCPU" to "2",
             "BLD_GAME_W" to "1024",
             "BLD_GAME_H" to "768",
             "BOX64_BOX32" to "1",
@@ -300,14 +316,27 @@ class Box64Runner(private val ctx: Context) {
             "SDL_AUDIODRIVER" to "dummy",
             "SDL_VIDEODRIVER" to "offscreen",
             "EGL_PLATFORM" to "surfaceless",
-            "GALLIUM_DRIVER" to (if (useVirgl) "virpipe" else "softpipe"),
+            "GALLIUM_DRIVER" to (if (useVulkan) "zink" else if (useVirgl) "virpipe" else "softpipe"),
             "LIBGL_ALWAYS_SOFTWARE" to "1",
             "LIBGL_DRIVERS_PATH" to File(mesaDir, "dri").absolutePath
         )
-        if (useVirgl) {
+        if (useVulkan) {
+            val icdJson = File(tmpDir, "virtio_icd.aarch64.json")
+            val virtioPath = File(mesaDir, "libvulkan_virtio.so").absolutePath
+            icdJson.writeText("{\"file_format_version\":\"1.0.0\",\"ICD\":{\"library_path\":\"$virtioPath\",\"api_version\":\"1.3.0\"}}")
+            env["VTEST_SOCKET_NAME"] = virglSock.absolutePath
+            env["VN_DEBUG"] = "vtest"
+            env["VK_DRIVER_FILES"] = icdJson.absolutePath
+            env["VK_ICD_FILENAMES"] = icdJson.absolutePath
+            env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
+            env["MESA_NO_ERROR"] = "1"
+            env["MESA_GLTHREAD"] = "false"
+            env["BLD_ZERO_COPY"] = "0"
+            log("[vulkan] Vulkan 1.1+ (Mesa Zink + Venus) aktivdir -> $virtioPath")
+        } else if (useVirgl) {
             env["VTEST_SOCKET_NAME"] = virglSock.absolutePath
             env["MESA_NO_ERROR"] = "1"
-            env["MESA_GLTHREAD"] = "true"
+            env["MESA_GLTHREAD"] = "false"
             if (!extraEnvOverrides["BLD_GPU_SOCK"].isNullOrEmpty()) {
                 env["BLD_ZERO_COPY"] = "1"
             }

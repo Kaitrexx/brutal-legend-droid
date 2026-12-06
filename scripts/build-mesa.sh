@@ -66,6 +66,38 @@ meson setup "$WORK_DIR/drm-build" \
 
 ninja -C "$WORK_DIR/drm-build" -j"$(nproc)" install
 
+
+# 1b. Build ARM64 Vulkan-Headers + Vulkan-Loader (libvulkan.so.1 for Mesa Zink + Virtio Venus ICD)
+if [ ! -d "$WORK_DIR/Vulkan-Headers/.git" ]; then
+  git clone --depth 1 --branch v1.3.296 https://github.com/KhronosGroup/Vulkan-Headers.git "$WORK_DIR/Vulkan-Headers"
+fi
+cmake -S "$WORK_DIR/Vulkan-Headers" -B "$WORK_DIR/vk-headers-build" \
+  -DCMAKE_INSTALL_PREFIX="$SYSROOT" \
+  -DVULKAN_HEADERS_ENABLE_MODULE=OFF
+cmake --install "$WORK_DIR/vk-headers-build"
+
+if [ ! -d "$WORK_DIR/Vulkan-Loader/.git" ]; then
+  git clone --depth 1 --branch v1.3.296 https://github.com/KhronosGroup/Vulkan-Loader.git "$WORK_DIR/Vulkan-Loader"
+fi
+rm -rf "$WORK_DIR/vk-loader-build"
+cmake -S "$WORK_DIR/Vulkan-Loader" -B "$WORK_DIR/vk-loader-build" \
+  -G Ninja \
+  -DCMAKE_SYSTEM_NAME=Linux \
+  -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+  -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+  -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+  -DCMAKE_INSTALL_PREFIX="$SYSROOT" \
+  -DCMAKE_INSTALL_LIBDIR=lib \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DVULKAN_HEADERS_INSTALL_DIR="$SYSROOT" \
+  -DBUILD_WSI_XCB_SUPPORT=OFF \
+  -DBUILD_WSI_XLIB_SUPPORT=OFF \
+  -DBUILD_WSI_WAYLAND_SUPPORT=OFF \
+  -DBUILD_WSI_DIRECTFB_SUPPORT=OFF \
+  -DBUILD_TESTS=OFF \
+  -DUSE_GAS=OFF
+ninja -C "$WORK_DIR/vk-loader-build" -j"$(nproc)" install
+
 # 2. Build lightweight ARM64 Mesa (EGL + GLES2 + softpipe + virgl, no LLVM/X11/Wayland)
 if [ ! -d "$WORK_DIR/mesa/.git" ]; then
   git clone --depth 1 --branch mesa-24.2.8 https://gitlab.freedesktop.org/mesa/mesa.git "$WORK_DIR/mesa"
@@ -124,8 +156,8 @@ meson setup "$WORK_DIR/build" \
   --libdir=lib \
   -Dbuildtype=release \
   -Dplatforms= \
-  -Dgallium-drivers=softpipe,virgl \
-  -Dvulkan-drivers= \
+  -Dgallium-drivers=softpipe,virgl,zink \
+  -Dvulkan-drivers=virtio \
   -Dglx=disabled \
   -Dgbm=disabled \
   -Dglvnd=disabled \
@@ -146,6 +178,12 @@ DESTDIR="$STAGE" ninja -C "$WORK_DIR/build" -j"$(nproc)" install
 
 # 3. Stage runtime shared libraries with exact SONAMEs (dereferencing symlinks for Android assets)
 cp -fL "$SYSROOT/lib/libdrm.so.2" "$OUT_DIR/libdrm.so.2"
+if [ -e "$SYSROOT/lib/libvulkan.so.1" ]; then
+  cp -fL "$SYSROOT/lib/libvulkan.so.1" "$OUT_DIR/libvulkan.so.1"
+fi
+if [ -e "$STAGE/usr/lib/libvulkan_virtio.so" ]; then
+  cp -fL "$STAGE/usr/lib/libvulkan_virtio.so" "$OUT_DIR/libvulkan_virtio.so"
+fi
 
 for soname in libEGL.so.1 libGLESv2.so.2 libglapi.so.0; do
   if [ -e "$STAGE/usr/lib/$soname" ]; then

@@ -577,7 +577,7 @@ meson setup "$WORK_DIR/virgl-build" "$WORK_DIR/virglrenderer" \
   --default-library=static \
   -Dbuildtype=release \
   -Dplatforms=egl \
-  -Dvenus=false \
+  -Dvenus=true \
   -Dminigbm_allocation=false \
   -Dtests=false \
   -Dfuzzer=false
