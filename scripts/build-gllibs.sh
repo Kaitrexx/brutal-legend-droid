@@ -39,6 +39,7 @@ if "BLD_HINT_INIT_CONTEXT" not in src:
 #include <sys/un.h>
 #include <pthread.h>
 #include <time.h>
+#include <dirent.h>
 
 #define BLD_HINT_INIT_CONTEXT 0xB1D00001u
 #define BLD_HINT_SWAP_BUFFERS 0xB1D00002u
@@ -89,15 +90,81 @@ volatile unsigned long bld_cnt_tex = 0;
 volatile unsigned long bld_cnt_link = 0;
 static int bld_stat_started = 0;
 
+static void bld_dump_stall_info(void) {
+    fprintf(stderr, "[bld-stall] === THREADS (/proc/self/task) ===\n");
+    DIR* d = opendir("/proc/self/task");
+    if (d) {
+        struct dirent* de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            char p_stat[128], p_wchan[128], buf[256], wchan[128];
+            snprintf(p_stat, sizeof(p_stat), "/proc/self/task/%s/stat", de->d_name);
+            snprintf(p_wchan, sizeof(p_wchan), "/proc/self/task/%s/wchan", de->d_name);
+            buf[0] = 0; wchan[0] = 0;
+            FILE* f = fopen(p_stat, "r");
+            if (f) { if (fgets(buf, sizeof(buf), f)) {} fclose(f); }
+            f = fopen(p_wchan, "r");
+            if (f) { if (fgets(wchan, sizeof(wchan), f)) {} fclose(f); }
+            char* rp = strrchr(buf, ')');
+            char state = '?';
+            unsigned long utime = 0, stime = 0;
+            if (rp) {
+                char st_ch = '?';
+                unsigned long dummy = 0;
+                sscanf(rp + 2, "%c %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu",
+                       &st_ch, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy,
+                       &dummy, &dummy, &dummy, &dummy, &utime, &stime);
+                state = st_ch;
+            }
+            fprintf(stderr, "[bld-stall] tid=%s state=%c utime=%lu stime=%lu wchan=%s\n",
+                    de->d_name, state, utime, stime, wchan[0] ? wchan : "?");
+        }
+        closedir(d);
+    }
+    fprintf(stderr, "[bld-stall] === OPEN FDS (/proc/self/fd) ===\n");
+    d = opendir("/proc/self/fd");
+    if (d) {
+        struct dirent* de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            char p_fd[128], target[256];
+            snprintf(p_fd, sizeof(p_fd), "/proc/self/fd/%s", de->d_name);
+            ssize_t n = readlink(p_fd, target, sizeof(target) - 1);
+            if (n > 0) {
+                target[n] = 0;
+                fprintf(stderr, "[bld-stall] fd=%s -> %s\n", de->d_name, target);
+            }
+        }
+        closedir(d);
+    }
+    fflush(stderr);
+}
+
 static void* bld_stat_thread(void* arg) {
     (void)arg;
     time_t t0 = time(NULL);
+    unsigned long prev_sig = 0;
+    int stall_ticks = 0;
+    int dumped = 0;
     while (1) {
         sleep(5);
         int dt = (int)(time(NULL) - t0);
+        unsigned long cur_sig = bld_cnt_clear + bld_cnt_draw + bld_cnt_shader + bld_cnt_link + bld_cnt_tex + (unsigned long)bld_frames_sent;
         fprintf(stderr, "[bld-stat] +%ds | clear=%lu draw=%lu shader=%lu link=%lu tex=%lu swap=%d\n",
                 dt, bld_cnt_clear, bld_cnt_draw, bld_cnt_shader, bld_cnt_link, bld_cnt_tex, bld_frames_sent);
         fflush(stderr);
+        if (bld_cnt_tex >= 100 && cur_sig == prev_sig) {
+            stall_ticks++;
+            if (stall_ticks == 3 && !dumped) {
+                dumped = 1;
+                bld_dump_stall_info();
+            } else if (stall_ticks == 6) {
+                bld_dump_stall_info();
+            }
+        } else {
+            stall_ticks = 0;
+        }
+        prev_sig = cur_sig;
     }
     return NULL;
 }
