@@ -154,7 +154,14 @@ else:
 
 # Patch vrend_decode.c: do not abort command buffer / kill client on non-fatal GLES EINVAL (22)
 import os
-dec_path = os.path.join(os.path.dirname(p), "src", "vrend_decode.c")
+root_dir = os.path.dirname(p)
+dec_path = None
+for r, _, fs in os.walk(root_dir):
+    if "vrend_decode.c" in fs:
+        dec_path = os.path.join(r, "vrend_decode.c")
+        break
+assert dec_path, "vrend_decode.c not found in virglrenderer!"
+print("Found vrend_decode.c at:", dec_path)
 with open(dec_path, "r", encoding="utf-8") as f:
     dsrc = f.read()
 
@@ -180,7 +187,11 @@ if "BLD_NONFATAL_EINVAL" not in blk:
     print("Patched src/vrend_decode.c: non-fatal EINVAL on Mali GLES!")
 
 # Also ensure vtest_submit_cmd never kills client socket on EINVAL
-vtest_path = os.path.join(os.path.dirname(p), "vtest", "vtest_renderer.c")
+vtest_path = ""
+for r, _, fs in os.walk(root_dir):
+    if "vtest_renderer.c" in fs:
+        vtest_path = os.path.join(r, "vtest_renderer.c")
+        break
 if os.path.exists(vtest_path):
     with open(vtest_path, "r", encoding="utf-8") as f:
         vsrc = f.read()
