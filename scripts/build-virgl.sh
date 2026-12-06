@@ -251,6 +251,8 @@ static AHardwareBuffer *bld_ahb_bufs[3] = { NULL, NULL, NULL };
 static EGLImageKHR bld_ahb_imgs[3] = { EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR };
 static GLuint bld_ahb_texs[3] = { 0, 0, 0 };
 static GLuint bld_ahb_fbos[3] = { 0, 0, 0 };
+static GLsync bld_ahb_sync[3] = { NULL, NULL, NULL };
+static int bld_ahb_pending[3] = { 0, 0, 0 };
 static GLuint bld_ahb_src_fbo = 0;
 
 static bld_pfn_eglGetNativeClientBufferANDROID bld_eglGetNativeClientBufferANDROID = NULL;
@@ -271,6 +273,8 @@ static int bld_send_all(int fd, const void *buf, size_t len) {
 
 static void bld_ahb_cleanup(EGLDisplay dpy) {
     for (int i = 0; i < 3; i++) {
+        if (bld_ahb_sync[i]) { glDeleteSync(bld_ahb_sync[i]); bld_ahb_sync[i] = NULL; }
+        bld_ahb_pending[i] = 0;
         if (bld_ahb_fbos[i]) { glDeleteFramebuffers(1, &bld_ahb_fbos[i]); bld_ahb_fbos[i] = 0; }
         if (bld_ahb_texs[i]) { glDeleteTextures(1, &bld_ahb_texs[i]); bld_ahb_texs[i] = 0; }
         if (bld_ahb_imgs[i] != EGL_NO_IMAGE_KHR && bld_eglDestroyImageKHR && dpy != EGL_NO_DISPLAY) {
@@ -369,7 +373,7 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
         }
         if (!bld_ahb_src_fbo) glGenFramebuffers(1, &bld_ahb_src_fbo);
         bld_ahb_w = w; bld_ahb_h = h; bld_ahb_cur = 0; bld_ahb_ready = 1;
-        fprintf(stderr, "[virgl-ahb] Zero-Copy AHardwareBuffer active: %dx%d (3x GPU triple-buffered)\\n", w, h);
+        fprintf(stderr, "[virgl-ahb] Zero-Copy AHardwareBuffer active: %dx%d (3x pipelined GLsync triple-buffer)\\n", w, h);
         fflush(stderr);
     }
 
@@ -390,25 +394,44 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw);
 
-    struct timespec _ts0, _ts1;
-    clock_gettime(CLOCK_MONOTONIC, &_ts0);
-    glFinish();
-    clock_gettime(CLOCK_MONOTONIC, &_ts1);
-    double _fin_ms = ((double)(_ts1.tv_sec - _ts0.tv_sec) * 1000.0) + ((double)(_ts1.tv_nsec - _ts0.tv_nsec) / 1e6);
-    if (_fin_ms > 500.0) {
-        static int _slow_cnt = 0;
-        if (_slow_cnt++ < 15) {
-            fprintf(stderr, "[virgl-ahb] SLOW GPU FINISH: %.1fms (glErr=0x%x)\\n", _fin_ms, (unsigned int)glGetError());
-            fflush(stderr);
+    /* Stage 4: 1-frame CPU+GPU pipelining via native Mali GLES 3.2 GLsync (eliminates serial glFinish stall!) */
+    int cur = bld_ahb_cur;
+    if (bld_ahb_sync[cur]) {
+        glClientWaitSync(bld_ahb_sync[cur], GL_SYNC_FLUSH_COMMANDS_BIT, 200000000ULL);
+        glDeleteSync(bld_ahb_sync[cur]);
+        bld_ahb_sync[cur] = NULL;
+    }
+    bld_ahb_sync[cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    bld_ahb_pending[cur] = 1;
+    glFlush();
+
+    /* Wait ONLY on previous frame (cur+2)%3 which rendered on Mali while CPU decoded current frame */
+    int prev = (cur + 2) % 3;
+    if (bld_ahb_pending[prev]) {
+        struct timespec _ts0, _ts1;
+        clock_gettime(CLOCK_MONOTONIC, &_ts0);
+        if (bld_ahb_sync[prev]) {
+            glClientWaitSync(bld_ahb_sync[prev], GL_SYNC_FLUSH_COMMANDS_BIT, 500000000ULL);
+            glDeleteSync(bld_ahb_sync[prev]);
+            bld_ahb_sync[prev] = NULL;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &_ts1);
+        double _fin_ms = ((double)(_ts1.tv_sec - _ts0.tv_sec) * 1000.0) + ((double)(_ts1.tv_nsec - _ts0.tv_nsec) / 1e6);
+        if (_fin_ms > 500.0) {
+            static int _slow_cnt = 0;
+            if (_slow_cnt++ < 15) {
+                fprintf(stderr, "[virgl-ahb] SLOW GPU SYNC: %.1fms (glErr=0x%x)\\n", _fin_ms, (unsigned int)glGetError());
+                fflush(stderr);
+            }
+        }
+        bld_ahb_pending[prev] = 0;
+        uint32_t prst[2] = { 0x50525354u, (uint32_t)prev };
+        if (bld_send_all(bld_ahb_fd, prst, sizeof(prst)) != 0) {
+            close(bld_ahb_fd); bld_ahb_fd = -1; bld_ahb_ready = 0;
+            return 0;
         }
     }
-
-    uint32_t prst[2] = { 0x50525354u, (uint32_t)bld_ahb_cur };
-    if (bld_send_all(bld_ahb_fd, prst, sizeof(prst)) != 0) {
-        close(bld_ahb_fd); bld_ahb_fd = -1; bld_ahb_ready = 0;
-        return 0;
-    }
-    bld_ahb_cur = (bld_ahb_cur + 1) % 3;
+    bld_ahb_cur = (cur + 1) % 3;
     return 1;
 }
 /* === END BLD_AHB_ZERO_COPY === */
