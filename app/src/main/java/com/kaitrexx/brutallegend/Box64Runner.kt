@@ -15,6 +15,15 @@ class Box64Runner(private val ctx: Context) {
 
     fun isRunning(): Boolean = currentProcess.get()?.isAlive == true
 
+    fun getBox64Pid(): Long = extractPid(currentProcess.get())
+    fun getVirglPid(): Long = extractPid(virglProcess.get())
+
+    private fun extractPid(p: Process?): Long {
+        if (p == null || !p.isAlive) return -1L
+        val m = Regex("pid=(\\d+)").find(p.toString())
+        return m?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+    }
+
     fun stop(log: (String) -> Unit) {
         val p = currentProcess.getAndSet(null)
         if (p != null) {

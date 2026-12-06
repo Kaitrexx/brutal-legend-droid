@@ -9,6 +9,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.os.PerformanceHintManager
+import android.os.Process
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -43,6 +45,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var logOverlayText: TextView
     private lateinit var box64Runner: Box64Runner
     private val audioServer = AudioServer()
+    private lateinit var perfMonitor: PerfMonitor
 
     private val gameExecutor = Executors.newSingleThreadExecutor()
     private val rendering = AtomicBoolean(false)
@@ -66,6 +69,11 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         box64Runner = Box64Runner(this)
+        perfMonitor = PerfMonitor(this)
+        try {
+            window.setSustainedPerformanceMode(true)
+        } catch (_: Throwable) {
+        }
 
         graphicsMode = intent.getStringExtra(EXTRA_GRAPHICS_MODE) ?: "Auto"
         gameDirPath = intent.getStringExtra(EXTRA_GAME_DIR)
@@ -307,28 +315,66 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 launchGameProcess(sockPath)
             }
 
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Throwable) {
+            }
+            var hintSession: PerformanceHintManager.Session? = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    val phm = getSystemService(PerformanceHintManager::class.java)
+                    val targetNs = if (fpsLimit == 60) 16_666_666L else 33_333_333L
+                    hintSession = phm?.createHintSession(intArrayOf(Process.myTid()), targetNs)
+                    if (hintSession != null) {
+                        appendGameLog("[perf] ADPF PerformanceHintSession aktiv (hədəf=${targetNs / 1_000_000L}ms)")
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+
             var uiFrames = 0
+            var secTicks = 0
             var lastGameFrames = NativeBridge.getGameFrameCount()
             var lastTime = System.nanoTime()
             while (rendering.get()) {
+                val t0 = System.nanoTime()
                 if (!NativeBridge.renderGpuFrame()) break
+                val t1 = System.nanoTime()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hintSession != null) {
+                    try {
+                        hintSession.reportActualWorkDuration((t1 - t0).coerceAtLeast(1_000_000L))
+                    } catch (_: Throwable) {
+                    }
+                }
                 uiFrames++
-                val now = System.nanoTime()
-                val dtNs = now - lastTime
+                val dtNs = t1 - lastTime
                 if (dtNs >= 1_000_000_000L) {
                     val curGameFrames = NativeBridge.getGameFrameCount()
                     val gameFps = (curGameFrames - lastGameFrames) * 1_000_000_000.0 / dtNs
                     lastGameFrames = curGameFrames
                     val uiFps = uiFrames
                     uiFrames = 0
-                    lastTime = now
+                    lastTime = t1
+                    secTicks++
+
+                    val snap = perfMonitor.sample(box64Runner.getBox64Pid(), box64Runner.getVirglPid())
+                    if (secTicks % 5 == 0) {
+                        appendGameLog(snap.logLine())
+                    }
                     val gameFpsStr = String.format(Locale.US, "%.1f", gameFps)
+                    val sysStr = snap.hudSuffix()
                     runOnUiThread {
                         if (!isFinishing) {
                             val limTag = if (fpsLimit > 0) "/$fpsLimit" else ""
-                            hudText.text = "Game: $gameFpsStr$limTag FPS (UI: $uiFps) | $graphicsMode | $gpuInfoLine"
+                            hudText.text = "$gameFpsStr$limTag FPS | $sysStr"
                         }
                     }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    hintSession?.close()
+                } catch (_: Throwable) {
                 }
             }
             NativeBridge.destroyGpuSurface()
