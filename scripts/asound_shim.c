@@ -154,6 +154,10 @@ int snd_device_name_free_hint(void** hints) {
 int snd_pcm_open(bld_pcm_t** pcmp, const char* name, int stream, int mode) {
     (void)mode;
     if (!pcmp) return -EINVAL;
+    const char* en = getenv("BLD_ENABLE_ALSA");
+    if (!en || strcmp(en, "1") != 0) {
+        return -ENODEV; /* Bypass FMODEx ALSA hang on Box32 until PulseAudio bridge is active */
+    }
     if (stream != 0) return -ENODEV; /* Playback only */
     bld_pcm_t* p = (bld_pcm_t*)calloc(1, sizeof(bld_pcm_t));
     if (!p) return -ENOMEM;
