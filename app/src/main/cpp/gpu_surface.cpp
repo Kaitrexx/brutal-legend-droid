@@ -59,6 +59,7 @@ struct GpuState {
     std::atomic<int> ipcClientFd{-1};
     std::string ipcSockPath;
     uint64_t frameCount = 0;
+    std::atomic<uint64_t> gameFrameCount{0};
     bool ready = false;
 
     std::atomic<bool> ipcRunning{false};
@@ -171,6 +172,7 @@ void ipcServerLoop(int listenFd) {
                 g_gpu.pendingH = h;
                 g_gpu.hasFrame = true;
                 g_gpu.frameDirty = true;
+                g_gpu.gameFrameCount.fetch_add(1, std::memory_order_relaxed);
             }
         }
         g_gpu.ipcClientFd.store(-1);
@@ -322,6 +324,7 @@ Java_com_kaitrexx_brutallegend_NativeBridge_initGpuSurface(
     eglQuerySurface(dpy, surf, EGL_HEIGHT, &g_gpu.height);
     initQuadResourcesLocked();
     g_gpu.frameCount = 0;
+    g_gpu.gameFrameCount.store(0, std::memory_order_relaxed);
     g_gpu.ready = true;
 
     const char* sp = jsockPath ? env->GetStringUTFChars(jsockPath, nullptr) : nullptr;
@@ -379,6 +382,11 @@ Java_com_kaitrexx_brutallegend_NativeBridge_renderGpuFrame(JNIEnv* /*env*/, jobj
     }
 
     return eglSwapBuffers(g_gpu.display, g_gpu.surface) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_kaitrexx_brutallegend_NativeBridge_getGameFrameCount(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return static_cast<jlong>(g_gpu.gameFrameCount.load(std::memory_order_relaxed));
 }
 
 extern "C" JNIEXPORT void JNICALL

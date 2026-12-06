@@ -26,12 +26,12 @@ jobs:
             app/src/main/assets/x86lib
           key: box64-arm64-box32-${{ hashFiles('scripts/build-box64.sh') }}
 
-      - name: Cache GL libs (GL4ES + GLU)
+      - name: Cache GL libs (Native Mesa GL + GLU + ALSA)
         id: gllibs-cache
         uses: actions/cache@v4
         with:
           path: app/src/main/assets/gllibs
-          key: gllibs-arm64-${{ hashFiles('scripts/build-gllibs.sh', 'scripts/glu_shim.c') }}
+          key: gllibs-arm64-${{ hashFiles('scripts/build-gllibs.sh', 'scripts/glu_shim.c', 'scripts/asound_shim.c') }}
 
       - name: Cache x86 SDL2 (with BLD_GPU_SOCK bridge)
         id: sdl2-cache
@@ -47,11 +47,24 @@ jobs:
           path: app/src/main/assets/mesa
           key: mesa-arm64-${{ hashFiles('scripts/build-mesa.sh') }}
 
-      - name: Install cross-compilers and Mesa build tools
-        if: steps.box64-cache.outputs.cache-hit != 'true' || steps.gllibs-cache.outputs.cache-hit != 'true' || steps.sdl2-cache.outputs.cache-hit != 'true' || steps.mesa-cache.outputs.cache-hit != 'true'
+      - name: Cache Android VirGL Server (Hardware Mali/Adreno GLES host)
+        id: virgl-cache
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/virgl-stage/arm64-v8a
+          key: virgl-arm64-${{ hashFiles('scripts/build-virgl.sh') }}
+
+      - name: Install cross-compilers and Mesa/VirGL build tools
+        if: steps.box64-cache.outputs.cache-hit != 'true' || steps.gllibs-cache.outputs.cache-hit != 'true' || steps.sdl2-cache.outputs.cache-hit != 'true' || steps.mesa-cache.outputs.cache-hit != 'true' || steps.virgl-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross gcc-i686-linux-gnu libc6-dev-i386-cross cmake meson ninja-build bison flex python3 python3-mako python3-yaml
+
+      - name: Install SDK platform, build-tools, NDK and CMake
+        run: |
+          SDKM="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" "cmake;3.22.1"
 
       - name: Build Box64 (ARM64 + BOX32) and stage glibc runtime
         if: steps.box64-cache.outputs.cache-hit != 'true'
@@ -59,7 +72,7 @@ jobs:
           chmod +x scripts/build-box64.sh
           ./scripts/build-box64.sh
 
-      - name: Build GL4ES (libGL.so.1) and GLU (libGLU.so.1)
+      - name: Build Native Mesa GL bridge (libGL.so.1), GLU and ALSA shim
         if: steps.gllibs-cache.outputs.cache-hit != 'true'
         run: |
           chmod +x scripts/build-gllibs.sh
@@ -77,6 +90,18 @@ jobs:
           chmod +x scripts/build-mesa.sh
           ./scripts/build-mesa.sh
 
+      - name: Build Android VirGL Server (libvirgl_test_server.so)
+        if: steps.virgl-cache.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-virgl.sh
+          ./scripts/build-virgl.sh
+
+      - name: Stage VirGL server into jniLibs
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp -f app/src/main/virgl-stage/arm64-v8a/libvirgl_test_server.so app/src/main/jniLibs/arm64-v8a/libvirgl_test_server.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/
+
       - name: Cache Gradle
         uses: actions/cache@v4
         with:
@@ -86,12 +111,6 @@ jobs:
           key: gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-
-
-      - name: Install SDK platform, build-tools, NDK and CMake
-        run: |
-          SDKM="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
-          yes | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" "cmake;3.22.1"
 
       - name: Build debug APK
         run: |

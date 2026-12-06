@@ -221,19 +221,25 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 launchGameProcess(sockPath)
             }
 
-            var frames = 0
+            var uiFrames = 0
+            var lastGameFrames = NativeBridge.getGameFrameCount()
             var lastTime = System.nanoTime()
             while (rendering.get()) {
                 if (!NativeBridge.renderGpuFrame()) break
-                frames++
+                uiFrames++
                 val now = System.nanoTime()
-                if (now - lastTime >= 1_000_000_000L) {
-                    val fps = frames
-                    frames = 0
+                val dtNs = now - lastTime
+                if (dtNs >= 1_000_000_000L) {
+                    val curGameFrames = NativeBridge.getGameFrameCount()
+                    val gameFps = (curGameFrames - lastGameFrames) * 1_000_000_000.0 / dtNs
+                    lastGameFrames = curGameFrames
+                    val uiFps = uiFrames
+                    uiFrames = 0
                     lastTime = now
+                    val gameFpsStr = String.format(Locale.US, "%.1f", gameFps)
                     runOnUiThread {
                         if (!isFinishing) {
-                            hudText.text = "FPS: $fps | $graphicsMode | $gpuInfoLine"
+                            hudText.text = "Game: $gameFpsStr FPS (UI: $uiFps) | $graphicsMode | $gpuInfoLine"
                         }
                     }
                 }

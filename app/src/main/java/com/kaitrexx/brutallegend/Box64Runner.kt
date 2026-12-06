@@ -7,10 +7,11 @@ import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.atomic.AtomicReference
 
-/** Box64 (ARM64 + BOX32) prosesini glibc + Mesa + x86 SDL2 (BLD_GPU_SOCK) ilə icra edir. */
+/** Box64 (ARM64 + BOX32) prosesini glibc + Mesa (Hardware VirGL / Softpipe fallback) + x86 SDL2 ilə icra edir. */
 class Box64Runner(private val ctx: Context) {
 
     private val currentProcess = AtomicReference<Process?>(null)
+    private val virglProcess = AtomicReference<Process?>(null)
 
     fun isRunning(): Boolean = currentProcess.get()?.isAlive == true
 
@@ -23,6 +24,80 @@ class Box64Runner(private val ctx: Context) {
             } catch (_: Throwable) {
             }
             log("[box64] Proses dayandırıldı.")
+        }
+        stopVirglServer(log)
+    }
+
+    private fun stopVirglServer(log: (String) -> Unit) {
+        val vp = virglProcess.getAndSet(null)
+        if (vp != null) {
+            vp.destroy()
+            try {
+                vp.destroyForcibly()
+            } catch (_: Throwable) {
+            }
+            log("[virgl] Server dayandırıldı.")
+        }
+    }
+
+    private fun startVirglServer(sockFile: File, log: (String) -> Unit): Boolean {
+        stopVirglServer(log)
+        val nativeDir = File(ctx.applicationInfo.nativeLibraryDir)
+        val virglBin = File(nativeDir, "libvirgl_test_server.so")
+        if (!virglBin.exists()) {
+            log("[virgl] libvirgl_test_server.so tapılmadı, softpipe işlədiləcək.")
+            return false
+        }
+        if (sockFile.exists()) sockFile.delete()
+        val cmd = listOf(
+            virglBin.absolutePath,
+            "--no-fork",
+            "--use-egl-surfaceless",
+            "--use-gles",
+            "--socket-path=${sockFile.absolutePath}"
+        )
+        log("[virgl] Başladılır: ${cmd.joinToString(" ")}")
+        return try {
+            val pb = ProcessBuilder(cmd)
+            pb.directory(sockFile.parentFile)
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            virglProcess.set(proc)
+            Thread {
+                try {
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null) {
+                            log("[virgl] $line")
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }.apply {
+                isDaemon = true
+                name = "VirglLogReader"
+                start()
+            }
+            val deadline = System.currentTimeMillis() + 2500L
+            while (System.currentTimeMillis() < deadline) {
+                if (!proc.isAlive) {
+                    log("[virgl] Server erkən dayandı (exit=${proc.exitValue()}), softpipe-a keçilir.")
+                    stopVirglServer(log)
+                    return false
+                }
+                if (sockFile.exists()) {
+                    log("[virgl] Hardware Mali/GLES VirGL hazırdır -> ${sockFile.absolutePath}")
+                    return true
+                }
+                Thread.sleep(50)
+            }
+            log("[virgl] Soket 2.5s ərzində yaranmadı, softpipe-a keçilir.")
+            stopVirglServer(log)
+            false
+        } catch (t: Throwable) {
+            log("[virgl] XƏTA: ${t.javaClass.simpleName}: ${t.message}")
+            stopVirglServer(log)
+            false
         }
     }
 
@@ -37,7 +112,7 @@ class Box64Runner(private val ctx: Context) {
         val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
         "apk_${info.lastUpdateTime}"
     } catch (_: Throwable) {
-        "apk_v10"
+        "apk_v11"
     }
 
     private fun copyAssetRecursive(assetPath: String, target: File): Int {
@@ -122,7 +197,6 @@ class Box64Runner(private val ctx: Context) {
         log: (String) -> Unit,
         onDone: () -> Unit
     ) {
-        // Əvvəlcə runtime fayllarını (xüsusilə yeni sdl2, gllibs, mesa) APK-dan çıxarırıq
         if (prepareRuntime(log) == null) {
             onDone()
             return
@@ -159,7 +233,6 @@ class Box64Runner(private val ctx: Context) {
             log("[game/lib] qovluğu tapılmadı.")
         }
 
-        // Öz 32-bit x86 SDL2 (offscreen + libGL.so.1 körpüsü) faylımızı bin/lib-ə qoyuruq
         if (customSdl.exists()) {
             stageExecutable(customSdl, File(stagedLibDir, "libSDL2-2.0.so.0"), false, log)
         }
@@ -183,6 +256,10 @@ class Box64Runner(private val ctx: Context) {
         val homeDir = File(ctx.filesDir, "home").apply { mkdirs() }
         val tmpDir = File(ctx.filesDir, "tmp").apply { mkdirs() }
 
+        // Start native Android Hardware VirGL server (Mali-G52 / Adreno GLES 3.2), fallback to softpipe if unavailable
+        val virglSock = File(tmpDir, ".virgl_test")
+        val useVirgl = startVirglServer(virglSock, log)
+
         val env = linkedMapOf(
             "HOME" to homeDir.absolutePath,
             "TMPDIR" to tmpDir.absolutePath,
@@ -197,12 +274,15 @@ class Box64Runner(private val ctx: Context) {
             "SDL_AUDIODRIVER" to "dummy",
             "SDL_VIDEODRIVER" to "offscreen",
             "EGL_PLATFORM" to "surfaceless",
-            "GALLIUM_DRIVER" to "softpipe",
+            "GALLIUM_DRIVER" to (if (useVirgl) "virpipe" else "softpipe"),
             "LIBGL_ALWAYS_SOFTWARE" to "1",
             "LIBGL_DRIVERS_PATH" to File(mesaDir, "dri").absolutePath,
             "MESA_GL_VERSION_OVERRIDE" to "3.3COMPAT",
             "MESA_GLSL_VERSION_OVERRIDE" to "330"
         )
+        if (useVirgl) {
+            env["VTEST_SOCKET_NAME"] = virglSock.absolutePath
+        }
         env.putAll(extraEnvOverrides)
 
         runCommand(
@@ -270,6 +350,7 @@ class Box64Runner(private val ctx: Context) {
             log("[box64] XƏTA: ${t.javaClass.simpleName}: ${t.message}")
         } finally {
             currentProcess.set(null)
+            stopVirglServer(log)
             onDone()
         }
     }
