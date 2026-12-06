@@ -288,7 +288,7 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
     EGLDisplay dpy = eglGetCurrentDisplay();
     if (dpy == EGL_NO_DISPLAY) dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (dpy == EGL_NO_DISPLAY) {
-        static int _e1 = 0; if (!_e1++) { fprintf(stderr, "[virgl-ahb] EGL_NO_DISPLAY\n"); fflush(stderr); }
+        static int _e1 = 0; if (!_e1++) { fprintf(stderr, "[virgl-ahb] EGL_NO_DISPLAY\\n"); fflush(stderr); }
         return 0;
     }
 
@@ -310,7 +310,7 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
         addr.sun_family = AF_UNIX;
         strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
         if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-            static int _ec = 0; if (_ec++ < 3) { fprintf(stderr, "[virgl-ahb] connect(%s) failed errno=%d\n", sock_path, errno); fflush(stderr); }
+            static int _ec = 0; if (_ec++ < 3) { fprintf(stderr, "[virgl-ahb] connect(%s) failed errno=%d\\n", sock_path, errno); fflush(stderr); }
             close(fd);
             return 0;
         }
