@@ -174,6 +174,13 @@ for old, new in [
     ("SDL_EGL_GetSwapInterval", "OFFSCREEN_GLES_GetSwapInterval"),
 ]:
     vsrc = vsrc.replace(old, new)
+# Use configurable 16:9 widescreen resolution (default 800x450 = 2.2x fewer pixels than 1024x768)
+vsrc = re.sub(
+    r'mode\.w\s*=\s*1024\s*;\s*mode\.h\s*=\s*768\s*;',
+    'mode.w = (getenv("BLD_GAME_W") && atoi(getenv("BLD_GAME_W")) >= 320) ? atoi(getenv("BLD_GAME_W")) : 800;\n'
+    '    mode.h = (getenv("BLD_GAME_H") && atoi(getenv("BLD_GAME_H")) >= 240) ? atoi(getenv("BLD_GAME_H")) : 450;',
+    vsrc,
+)
 with open(vid_c, "w", encoding="utf-8", newline="\n") as f:
     f.write(vsrc)
 
@@ -272,21 +279,33 @@ void OFFSCREEN_PumpEvents(_THIS)
 
     SDL_Window *win = _this ? _this->windows : NULL;
     BldInputEvent ev;
-    int budget = 64;
+    int budget = 512;
+    int sum_dx = 0, sum_dy = 0;
     while (budget-- > 0) {
         ssize_t n = recv(bld_input_fd, &ev, sizeof(ev), MSG_DONTWAIT);
         if (n != (ssize_t)sizeof(ev)) break;
+        if (ev.type == 3) {
+            sum_dx += ev.code;
+            sum_dy += ev.value;
+            continue;
+        }
+        if ((sum_dx != 0 || sum_dy != 0) && win) {
+            SDL_SendMouseMotion(win, 0, 1, sum_dx, sum_dy);
+            sum_dx = 0;
+            sum_dy = 0;
+        }
         if (ev.type == 1) {
             SDL_SendKeyboardKey(SDL_PRESSED, (SDL_Scancode)ev.code);
         } else if (ev.type == 2) {
             SDL_SendKeyboardKey(SDL_RELEASED, (SDL_Scancode)ev.code);
-        } else if (ev.type == 3 && win) {
-            SDL_SendMouseMotion(win, 0, 1, ev.code, ev.value);
         } else if (ev.type == 4 && win) {
             SDL_SendMouseButton(win, 0, SDL_PRESSED, (Uint8)ev.code);
         } else if (ev.type == 5 && win) {
             SDL_SendMouseButton(win, 0, SDL_RELEASED, (Uint8)ev.code);
         }
+    }
+    if ((sum_dx != 0 || sum_dy != 0) && win) {
+        SDL_SendMouseMotion(win, 0, 1, sum_dx, sum_dy);
     }
 }
 

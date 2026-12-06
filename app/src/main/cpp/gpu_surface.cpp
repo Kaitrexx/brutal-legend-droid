@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -66,6 +68,7 @@ struct GpuState {
     std::thread ipcThread;
 
     std::mutex frameMu;
+    std::condition_variable frameCv;
     std::vector<uint8_t> pendingPixels;
     uint32_t pendingW = 0;
     uint32_t pendingH = 0;
@@ -178,6 +181,7 @@ void ipcServerLoop(int listenFd) {
                 g_gpu.frameDirty = true;
                 g_gpu.gameFrameCount.fetch_add(1, std::memory_order_relaxed);
             }
+            g_gpu.frameCv.notify_one();
         }
         g_gpu.ipcClientFd.store(-1);
         close(client);
@@ -187,6 +191,7 @@ void ipcServerLoop(int listenFd) {
 
 void stopIpcLocked() {
     g_gpu.ipcRunning.store(false);
+    g_gpu.frameCv.notify_all();
     int cfd = g_gpu.ipcClientFd.exchange(-1);
     if (cfd >= 0) {
         shutdown(cfd, SHUT_RDWR);
@@ -349,6 +354,17 @@ Java_com_kaitrexx_brutallegend_NativeBridge_initGpuSurface(
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_kaitrexx_brutallegend_NativeBridge_renderGpuFrame(JNIEnv* /*env*/, jobject /*thiz*/) {
+    {
+        std::unique_lock<std::mutex> fl(g_gpu.frameMu);
+        if (g_gpu.hasFrame && !g_gpu.frameDirty && g_gpu.ipcRunning.load()) {
+            g_gpu.frameCv.wait_for(fl, std::chrono::milliseconds(100), [] {
+                return g_gpu.frameDirty || !g_gpu.ipcRunning.load();
+            });
+        }
+        if (g_gpu.hasFrame && !g_gpu.frameDirty) {
+            return g_gpu.ready ? JNI_TRUE : JNI_FALSE;
+        }
+    }
     std::lock_guard<std::mutex> lock(g_gpu.mu);
     if (!g_gpu.ready || g_gpu.display == EGL_NO_DISPLAY) return JNI_FALSE;
 

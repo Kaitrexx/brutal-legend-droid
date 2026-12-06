@@ -56,7 +56,11 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private var lastTouchX = 0f
     private var lastTouchY = 0f
-    private var trackingLook = false
+    private var lookPointerId = -1
+    private var accumLookX = 0f
+    private var accumLookY = 0f
+    private var lastLookSendMs = 0L
+    private val recentLogs = ArrayDeque<String>(120)
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -76,24 +80,55 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
-        // Sağ ekran hissəsində barmaq sürüşdürmə = kamera (mouse look)
+        // Ekranda barmaq sürüşdürmə = kamera (mouse look, 20ms birləşdirilmiş, gecikməsiz)
         surfaceView.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    lastTouchX = ev.x
-                    lastTouchY = ev.y
-                    trackingLook = true
-                }
-                MotionEvent.ACTION_MOVE -> if (trackingLook) {
-                    val dx = ((ev.x - lastTouchX) * 1.4f).toInt()
-                    val dy = ((ev.y - lastTouchY) * 1.4f).toInt()
-                    if (dx != 0 || dy != 0) {
-                        sendInput(EVT_MOUSE_REL, dx, dy)
-                        lastTouchX = ev.x
-                        lastTouchY = ev.y
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (lookPointerId == -1) {
+                        val idx = ev.actionIndex
+                        lookPointerId = ev.getPointerId(idx)
+                        lastTouchX = ev.getX(idx)
+                        lastTouchY = ev.getY(idx)
+                        accumLookX = 0f
+                        accumLookY = 0f
+                        lastLookSendMs = 0L
                     }
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> trackingLook = false
+                MotionEvent.ACTION_MOVE -> {
+                    if (lookPointerId != -1) {
+                        val idx = ev.findPointerIndex(lookPointerId)
+                        if (idx >= 0) {
+                            val nx = ev.getX(idx)
+                            val ny = ev.getY(idx)
+                            accumLookX += (nx - lastTouchX) * 2.2f
+                            accumLookY += (ny - lastTouchY) * 2.2f
+                            lastTouchX = nx
+                            lastTouchY = ny
+                            val now = System.currentTimeMillis()
+                            if (now - lastLookSendMs >= 20L) {
+                                val dx = accumLookX.toInt()
+                                val dy = accumLookY.toInt()
+                                if (dx != 0 || dy != 0) {
+                                    sendInput(EVT_MOUSE_REL, dx, dy)
+                                    accumLookX -= dx
+                                    accumLookY -= dy
+                                    lastLookSendMs = now
+                                }
+                            }
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+                    val idx = ev.actionIndex
+                    if (ev.actionMasked == MotionEvent.ACTION_CANCEL || ev.getPointerId(idx) == lookPointerId) {
+                        val dx = accumLookX.toInt()
+                        val dy = accumLookY.toInt()
+                        if (dx != 0 || dy != 0) sendInput(EVT_MOUSE_REL, dx, dy)
+                        accumLookX = 0f
+                        accumLookY = 0f
+                        lookPointerId = -1
+                    }
+                }
             }
             true
         }
@@ -141,8 +176,13 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             text = "Log"
             textSize = 11f
             setOnClickListener {
-                logOverlayScroll.visibility =
-                    if (logOverlayScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                val show = logOverlayScroll.visibility != View.VISIBLE
+                logOverlayScroll.visibility = if (show) View.VISIBLE else View.GONE
+                if (show) {
+                    val snap = synchronized(logLock) { recentLogs.joinToString("\n") }
+                    logOverlayText.text = if (snap.isEmpty()) "" else "$snap\n"
+                    logOverlayScroll.post { logOverlayScroll.fullScroll(View.FOCUS_DOWN) }
+                }
             }
         }
 
@@ -174,7 +214,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         logOverlayScroll = ScrollView(this).apply {
             setBackgroundColor(0xA0000000.toInt())
-            visibility = if (autoLogEnabled) View.VISIBLE else View.GONE
+            visibility = View.GONE
             addView(logOverlayText)
         }
         root.addView(
@@ -358,6 +398,8 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         val line = "$time > $msg"
         synchronized(logLock) {
+            if (recentLogs.size >= 120) recentLogs.removeFirst()
+            recentLogs.addLast(line)
             try {
                 logWriter?.apply {
                     write(line)
@@ -367,13 +409,15 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             } catch (_: Throwable) {
             }
         }
-        runOnUiThread {
-            if (isFinishing || !::logOverlayText.isInitialized) return@runOnUiThread
-            logOverlayText.append("$line\n")
-            if (logOverlayText.length() > 40_000) {
-                logOverlayText.text = logOverlayText.text.takeLast(30_000)
+        if (::logOverlayScroll.isInitialized && logOverlayScroll.visibility == View.VISIBLE) {
+            runOnUiThread {
+                if (isFinishing || logOverlayScroll.visibility != View.VISIBLE) return@runOnUiThread
+                logOverlayText.append("$line\n")
+                if (logOverlayText.length() > 24_000) {
+                    logOverlayText.text = logOverlayText.text.takeLast(16_000)
+                }
+                logOverlayScroll.post { logOverlayScroll.fullScroll(View.FOCUS_DOWN) }
             }
-            logOverlayScroll.post { logOverlayScroll.fullScroll(View.FOCUS_DOWN) }
         }
     }
 
@@ -459,7 +503,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val extra = mutableMapOf(
             "BLD_GPU_SOCK" to sockPath,
             "BLD_INPUT_SOCK" to inputSockPath,
-            "BLD_READBACK_WIDTH" to "640",
+            "BLD_READBACK_WIDTH" to "512",
             "BLD_GRAPHICS_MODE" to graphicsMode,
             "BLD_WIDTH" to surfaceView.width.coerceAtLeast(640).toString(),
             "BLD_HEIGHT" to surfaceView.height.coerceAtLeast(360).toString()
