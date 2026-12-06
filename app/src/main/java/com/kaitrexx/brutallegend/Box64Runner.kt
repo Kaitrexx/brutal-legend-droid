@@ -282,6 +282,7 @@ class Box64Runner(private val ctx: Context) {
             "BOX64_DYNAREC_CALLRET" to "1",
             "BOX64_DYNAREC_X87DOUBLE" to "0",
             "BOX64_DYNAREC_WAIT" to "0",
+            "BOX64_DYNAREC_NATIVEFLAGS" to "1",
             "BLD_GAME_W" to "1024",
             "BLD_GAME_H" to "768",
             "BOX64_BOX32" to "1",
@@ -298,6 +299,7 @@ class Box64Runner(private val ctx: Context) {
         if (useVirgl) {
             env["VTEST_SOCKET_NAME"] = virglSock.absolutePath
             env["MESA_NO_ERROR"] = "1"
+            env["MESA_GLTHREAD"] = "true"
         } else {
             env["MESA_GL_VERSION_OVERRIDE"] = "3.3COMPAT"
             env["MESA_GLSL_VERSION_OVERRIDE"] = "330"

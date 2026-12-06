@@ -371,6 +371,23 @@ static int bld_send_h = 0;
 static int bld_send_ready = 0;
 static int bld_send_thread_started = 0;
 
+static uint64_t bld_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t bld_prof_last_end_ns = 0;
+static uint64_t bld_prof_sum_game_ns = 0;
+static uint64_t bld_prof_sum_map_ns = 0;
+static uint64_t bld_prof_sum_copy_ns = 0;
+static uint64_t bld_prof_sum_total_ns = 0;
+static unsigned long bld_prof_frames = 0;
+static unsigned long bld_prof_last_draws = 0;
+static uint64_t bld_ipc_sum_ns = 0;
+static unsigned long bld_ipc_frames = 0;
+static unsigned long bld_ipc_drops = 0;
+
 static void* bld_ipc_sender_thread(void* arg) {
     (void)arg;
     int ipc_fd = -1;
@@ -415,6 +432,7 @@ static void* bld_ipc_sender_thread(void* arg) {
             }
         }
         if (ipc_fd < 0) continue;
+        uint64_t t_ipc0 = bld_now_ns();
         uint32_t hdr[2] = { (uint32_t)w, (uint32_t)h };
         if (send(ipc_fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(hdr)) {
             close(ipc_fd); ipc_fd = -1; continue;
@@ -424,6 +442,10 @@ static void* bld_ipc_sender_thread(void* arg) {
             ssize_t n = send(ipc_fd, local_buf + sent, bytes - sent, MSG_NOSIGNAL);
             if (n <= 0) { close(ipc_fd); ipc_fd = -1; break; }
             sent += (size_t)n;
+        }
+        if (sent == bytes) {
+            bld_ipc_sum_ns += (bld_now_ns() - t_ipc0);
+            bld_ipc_frames++;
         }
     }
     return NULL;
@@ -449,6 +471,7 @@ static void bld_submit_frame_async(const uint8_t* pixels, int w, int h, size_t b
         bld_send_bytes = bytes;
         bld_send_w = w;
         bld_send_h = h;
+        if (bld_send_ready) bld_ipc_drops++;
         bld_send_ready = 1;
         pthread_cond_signal(&bld_send_cv);
     }
@@ -534,6 +557,30 @@ static void* bld_stat_thread(void* arg) {
         int dt = (int)(time(NULL) - t0);
         fprintf(stderr, "[bld-stat] +%ds | clear=%lu draw=%lu shader=%lu link=%lu tex=%lu swap=%d\n",
                 dt, bld_cnt_clear, bld_cnt_draw, bld_cnt_shader, bld_cnt_link, bld_cnt_tex, bld_frames_sent);
+        unsigned long pf = bld_prof_frames;
+        if (pf > 0) {
+            double inv = 1.0 / ((double)pf * 1e6);
+            double tot_ms = (double)bld_prof_sum_total_ns * inv;
+            double game_ms = (double)bld_prof_sum_game_ns * inv;
+            double map_ms = (double)bld_prof_sum_map_ns * inv;
+            double copy_ms = (double)bld_prof_sum_copy_ns * inv;
+            double fps = tot_ms > 0.01 ? (1000.0 / tot_ms) : 0.0;
+            unsigned long ddraws = bld_cnt_draw - bld_prof_last_draws;
+            double dpf = (double)ddraws / (double)pf;
+            unsigned long ipcf = bld_ipc_frames;
+            double ipc_ms = ipcf > 0 ? ((double)bld_ipc_sum_ns / ((double)ipcf * 1e6)) : 0.0;
+            fprintf(stderr, "[bld-prof] fps=%.1f | total=%.1fms (game+gl=%.1fms, pbo_map=%.1fms, copy+flush=%.1fms) | ipc=%.1fms drops=%lu | draws/f=%.0f\n",
+                    fps, tot_ms, game_ms, map_ms, copy_ms, ipc_ms, bld_ipc_drops, dpf);
+            bld_prof_sum_total_ns = 0;
+            bld_prof_sum_game_ns = 0;
+            bld_prof_sum_map_ns = 0;
+            bld_prof_sum_copy_ns = 0;
+            bld_prof_frames = 0;
+            bld_prof_last_draws = bld_cnt_draw;
+            bld_ipc_sum_ns = 0;
+            bld_ipc_frames = 0;
+            bld_ipc_drops = 0;
+        }
         fflush(stderr);
     }
     return NULL;
@@ -787,6 +834,9 @@ static void bld_ensure_scale_fbo(int target_w, int target_h) {
 
 static void bld_egl_swap_and_send(void) {
     if (!bld_egl_ready || !bld_glReadPixels) return;
+    uint64_t t_enter = bld_now_ns();
+    uint64_t t_map_ns = 0;
+    uint64_t t_copy_ns = 0;
 
     int out_w = bld_w;
     int out_h = bld_h;
@@ -846,6 +896,7 @@ static void bld_egl_swap_and_send(void) {
             int cur = bld_pbo_idx;
             int nxt = cur ^ 1;
             /* Start async DMA readback for current frame into pbo[cur] */
+            uint64_t t_m0 = bld_now_ns();
             bld_glBindBuffer(0x88EBu, bld_pbos[cur]);
             bld_glReadPixels(0, 0, out_w, out_h, 0x1908u, 0x1401u, (void*)0);
 
@@ -853,9 +904,12 @@ static void bld_egl_swap_and_send(void) {
             if (bld_pbo_primed) {
                 bld_glBindBuffer(0x88EBu, bld_pbos[nxt]);
                 void* mapped = bld_glMapBuffer(0x88EBu, 0x88B8u /* GL_READ_ONLY */);
+                uint64_t t_m1 = bld_now_ns();
+                t_map_ns = t_m1 - t_m0;
                 if (mapped) {
                     bld_submit_frame_async((const uint8_t*)mapped, out_w, out_h, bytes);
                     bld_glUnmapBuffer(0x88EBu);
+                    t_copy_ns = bld_now_ns() - t_m1;
                     did_pbo = 1;
                     bld_pbo_supported = 1;
                 } else {
@@ -889,7 +943,18 @@ static void bld_egl_swap_and_send(void) {
         bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
     }
 
+    uint64_t t_f0 = bld_now_ns();
     if (bld_glFlush) bld_glFlush();
+    uint64_t t_end = bld_now_ns();
+    t_copy_ns += (t_end - t_f0);
+    if (bld_prof_last_end_ns > 0) {
+        bld_prof_sum_game_ns += (t_enter - bld_prof_last_end_ns);
+        bld_prof_sum_map_ns += t_map_ns;
+        bld_prof_sum_copy_ns += t_copy_ns;
+        bld_prof_sum_total_ns += (t_end - bld_prof_last_end_ns);
+        bld_prof_frames++;
+    }
+    bld_prof_last_end_ns = t_end;
 
     bld_frames_sent++;
     if (bld_frames_sent == 1 || bld_frames_sent == 2 || bld_frames_sent == 20 || (bld_frames_sent % 100 == 0)) {
