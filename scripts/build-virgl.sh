@@ -286,7 +286,11 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
     if (!sock_path || !sock_path[0]) return 0;
 
     EGLDisplay dpy = eglGetCurrentDisplay();
-    if (dpy == EGL_NO_DISPLAY) return 0;
+    if (dpy == EGL_NO_DISPLAY) dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (dpy == EGL_NO_DISPLAY) {
+        static int _e1 = 0; if (!_e1++) { fprintf(stderr, "[virgl-ahb] EGL_NO_DISPLAY\n"); fflush(stderr); }
+        return 0;
+    }
 
     if (!bld_eglGetNativeClientBufferANDROID) {
         bld_eglGetNativeClientBufferANDROID = (bld_pfn_eglGetNativeClientBufferANDROID)eglGetProcAddress("eglGetNativeClientBufferANDROID");
@@ -306,6 +310,7 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
         addr.sun_family = AF_UNIX;
         strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
         if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            static int _ec = 0; if (_ec++ < 3) { fprintf(stderr, "[virgl-ahb] connect(%s) failed errno=%d\n", sock_path, errno); fflush(stderr); }
             close(fd);
             return 0;
         }
@@ -398,9 +403,11 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
     )
     assert m_fn, "vrend_renderer_transfer_send_iov not found in vrend_renderer.c!"
     hook = (
-        "\n   if (info && info->box && info->box->x == 0 && info->box->y == 0 && "
-        "info->box->width == 1 && info->box->height == 1 && res && res->gl_id != 0 && "
-        "res->target == GL_TEXTURE_2D && res->base.width0 >= 320 && res->base.height0 >= 240) {\n"
+        "\n   if (info && info->box && info->box->width == 1 && info->box->height == 1 && "
+        "res && res->gl_id != 0 && res->base.width0 >= 320 && res->base.height0 >= 240) {\n"
+        "      static int _ahb_hits = 0;\n"
+        "      if (_ahb_hits < 3) { fprintf(stderr, \"[virgl-ahb] hook hit #%d: gl_id=%u target=0x%x %ux%u box=(%d,%d %dx%d)\\n\", "
+        "++_ahb_hits, res->gl_id, res->target, res->base.width0, res->base.height0, info->box->x, info->box->y, info->box->width, info->box->height); fflush(stderr); }\n"
         "      if (bld_ahb_present_texture(res->gl_id, (int)res->base.width0, (int)res->base.height0)) return 0;\n"
         "   }\n"
     )
