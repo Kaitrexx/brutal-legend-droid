@@ -243,6 +243,13 @@ static void bld_egl_init_and_bind(unsigned int mode) {
             bld_h = req_h;
         }
 
+        const char* td = getenv("TMPDIR");
+        if (td && td[0]) {
+            char cdir[256];
+            snprintf(cdir, sizeof(cdir), "%s/mesa_shader_cache", td);
+            setenv("MESA_SHADER_CACHE_DIR", cdir, 0);
+            setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
+        }
         void* h_egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
         if (!h_egl) {
             fprintf(stderr, "[bld-egl] dlopen(libEGL.so.1) failed: %s\n", dlerror());
@@ -588,23 +595,24 @@ print(f"Total stat hooks installed: {len(hooked)}")
 
 # Enable real hardware extension probing in hardext.c using our already-current Mesa GLES 3.1 context
 hardext_path = os.path.join(glx_dir, "hardext.c")
-if os.path.exists(hardext_path):
-    with open(hardext_path, "r", encoding="utf-8") as f:
-        hx = f.read()
-    # Replace the early return inside `if (notest)` with fallthrough to glGetString(GL_EXTENSIONS)
-    hx2 = re.sub(
-        r'(if\s*\(\s*notest\s*\)\s*\{[^}]*Hardware test disabled[^}]*?)return\s*;',
-        r'\1/* BLD: EGL context already current, probing real GLES3 extensions! */',
-        hx,
-        count=1,
-        flags=re.S,
-    )
-    if hx2 != hx:
-        with open(hardext_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(hx2)
-        print("Patched glx/hardext.c to probe real GLES 3.1 extensions on current context!")
-    else:
-        print("Note: hardext.c notest pattern not matched; leaving unchanged.")
+with open(hardext_path, "r", encoding="utf-8") as f:
+    hx_lines = f.readlines()
+
+patched_hx = False
+for idx, line in enumerate(hx_lines):
+    if "Hardware test disabled" in line:
+        hx_lines[idx] = '        SHUT_LOGD("BLD: Probing real GLES3 extensions on active Mesa EGL context...\n");\n'
+        for j in range(idx + 1, min(idx + 8, len(hx_lines))):
+            if re.search(r'\breturn\s*;', hx_lines[j]):
+                hx_lines[j] = re.sub(r'\breturn\s*;', '/* BLD: do not return, probe active context! */', hx_lines[j], count=1)
+                patched_hx = True
+                break
+        break
+
+assert patched_hx, "Failed to find return; after Hardware test disabled in hardext.c!"
+with open(hardext_path, "w", encoding="utf-8", newline="\n") as f:
+    f.writelines(hx_lines)
+print("Patched glx/hardext.c cleanly to probe real GLES 3.1 extensions!")
 PYEOF
 
 mkdir -p "$WORK_DIR/gl4es-build"
