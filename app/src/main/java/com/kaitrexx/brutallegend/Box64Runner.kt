@@ -305,9 +305,7 @@ class Box64Runner(private val ctx: Context) {
             env["VTEST_SOCKET_NAME"] = virglSock.absolutePath
             env["MESA_NO_ERROR"] = "1"
             env["MESA_GLTHREAD"] = "true"
-            val shaderCacheDir = File(ctx.cacheDir, "mesa_shader_cache").apply { mkdirs() }
-            env["MESA_SHADER_CACHE_DISABLE"] = "false"
-            env["MESA_SHADER_CACHE_DIR"] = shaderCacheDir.absolutePath
+            env["MESA_SHADER_CACHE_DISABLE"] = "true"
             if (!extraEnvOverrides["BLD_GPU_SOCK"].isNullOrEmpty()) {
                 env["BLD_ZERO_COPY"] = "1"
             }
