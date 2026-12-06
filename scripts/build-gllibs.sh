@@ -85,7 +85,7 @@ GL_SYMS = sorted(set([
     "glTexCoord4s", "glTexCoord4sv", "glTexCoordPointer", "glTexEnvf", "glTexEnvfv",
     "glTexEnvi", "glTexEnviv", "glTexGend", "glTexGendv", "glTexGenf", "glTexGenfv",
     "glTexGeni", "glTexGeniv", "glTexImage1D", "glTexParameterf", "glTexParameterfv",
-    "glTexParameteri", "glTexParameteriv", "glTexSubImage1D", "glTexSubImage2D",
+     "glTexParameteriv", "glTexSubImage1D", "glTexSubImage2D",
     "glTranslated", "glTranslatef", "glVertex2d", "glVertex2dv", "glVertex2f",
     "glVertex2fv", "glVertex2i", "glVertex2iv", "glVertex2s", "glVertex2sv",
     "glVertex3d", "glVertex3dv", "glVertex3f", "glVertex3fv", "glVertex3i",
@@ -312,6 +312,10 @@ typedef void (*pfn_glBindBuffer)(unsigned int, unsigned int);
 typedef void (*pfn_glBufferData)(unsigned int, ptrdiff_t, const void*, unsigned int);
 typedef void* (*pfn_glMapBuffer)(unsigned int, unsigned int);
 typedef unsigned char (*pfn_glUnmapBuffer)(unsigned int);
+typedef void* (*pfn_glFenceSync)(unsigned int, unsigned int);
+typedef unsigned int (*pfn_glClientWaitSync)(void*, unsigned int, uint64_t);
+typedef void (*pfn_glDeleteSync)(void*);
+typedef void (*pfn_glTexParameteri)(unsigned int, unsigned int, int);
 
 static int bld_egl_ready = 0;
 static int bld_egl_in_progress = 0;
@@ -353,6 +357,13 @@ static pfn_glBindBuffer bld_glBindBuffer = NULL;
 static pfn_glBufferData bld_glBufferData = NULL;
 static pfn_glMapBuffer bld_glMapBuffer = NULL;
 static pfn_glUnmapBuffer bld_glUnmapBuffer = NULL;
+static pfn_glFenceSync bld_glFenceSync = NULL;
+static pfn_glClientWaitSync bld_glClientWaitSync = NULL;
+static pfn_glDeleteSync bld_glDeleteSync = NULL;
+static pfn_glTexParameteri real_glTexParameteri = NULL;
+static unsigned int bld_zc_fbo = 0;
+static unsigned int bld_zc_rbo = 0;
+static void* bld_prev_sync = NULL;
 
 static unsigned int bld_pbos[2] = { 0, 0 };
 static int bld_pbo_idx = 0;
@@ -733,6 +744,10 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         bld_glBufferData = (pfn_glBufferData)bld_eglGetProcAddress("glBufferData");
         bld_glMapBuffer = (pfn_glMapBuffer)bld_eglGetProcAddress("glMapBuffer");
         bld_glUnmapBuffer = (pfn_glUnmapBuffer)bld_eglGetProcAddress("glUnmapBuffer");
+        bld_glFenceSync = (pfn_glFenceSync)bld_eglGetProcAddress("glFenceSync");
+        bld_glClientWaitSync = (pfn_glClientWaitSync)bld_eglGetProcAddress("glClientWaitSync");
+        bld_glDeleteSync = (pfn_glDeleteSync)bld_eglGetProcAddress("glDeleteSync");
+        real_glTexParameteri = (pfn_glTexParameteri)bld_eglGetProcAddress("glTexParameteri");
 
         const char* ver = real_glGetString ? (const char*)real_glGetString(0x1F02u) : "?";
         const char* ren = real_glGetString ? (const char*)real_glGetString(0x1F01u) : "?";
@@ -845,29 +860,64 @@ static void bld_egl_swap_and_send(void) {
         bld_zc_mode = (zc && zc[0] == '1') ? 1 : 0;
     }
     if (bld_zc_mode == 1) {
-        int prev_read = 0;
-        if (bld_glGetIntegerv) bld_glGetIntegerv(0x8CAAu, &prev_read);
-        if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, 0u);
-        uint32_t dummy_px = 0;
+        int prev_draw = 0, prev_read = 0;
+        if (bld_glGetIntegerv) {
+            bld_glGetIntegerv(0x8CA6u, &prev_draw);
+            bld_glGetIntegerv(0x8CAAu, &prev_read);
+        }
+        if (!bld_zc_fbo && bld_glGenFramebuffers && bld_glGenRenderbuffers &&
+            bld_glBindRenderbuffer && bld_glRenderbufferStorage &&
+            bld_glFramebufferRenderbuffer && bld_glBindFramebuffer) {
+            int prev_rbo = 0;
+            if (bld_glGetIntegerv) bld_glGetIntegerv(0x8CA7u, &prev_rbo);
+            bld_glGenFramebuffers(1, &bld_zc_fbo);
+            bld_glGenRenderbuffers(1, &bld_zc_rbo);
+            bld_glBindRenderbuffer(0x8D41u, bld_zc_rbo);
+            bld_glRenderbufferStorage(0x8D41u, 0x8058u /* GL_RGBA8 */, 1, 1);
+            bld_glBindFramebuffer(0x8D40u, bld_zc_fbo);
+            bld_glFramebufferRenderbuffer(0x8D40u, 0x8CE0u, 0x8D41u, bld_zc_rbo);
+            bld_glBindRenderbuffer(0x8D41u, (unsigned int)prev_rbo);
+            bld_glBindFramebuffer(0x8CA9u, (unsigned int)prev_draw);
+            bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
+        }
         uint64_t t_m0 = bld_now_ns();
-        bld_glReadPixels(0, 0, 1, 1, 0x1908u, 0x1401u, &dummy_px);
-        uint64_t t_m1 = bld_now_ns();
-        t_map_ns = t_m1 - t_m0;
-        if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
-        if (bld_glFlush) bld_glFlush();
+        if (bld_zc_fbo && bld_glBlitFramebuffer && bld_glBindFramebuffer) {
+            /* Fire-and-forget 1x1 blit -> triggers ASYNC Zero-Copy AHB present inside virgl_test_server! */
+            bld_glBindFramebuffer(0x8CA8u, 0u);
+            bld_glBindFramebuffer(0x8CA9u, bld_zc_fbo);
+            bld_glBlitFramebuffer(0, 0, 1, 1, 0, 0, 1, 1, 0x00004000u, 0x2600u /* GL_NEAREST */);
+            bld_glBindFramebuffer(0x8CA9u, (unsigned int)prev_draw);
+            bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
+            if (bld_glFlush) bld_glFlush();
+            /* 1-frame fence: keeps CPU & Mali GPU 100% overlapped with max 1 frame latency! */
+            if (bld_glFenceSync && bld_glClientWaitSync && bld_glDeleteSync) {
+                void* cur_sync = bld_glFenceSync(0x9117u /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0u);
+                if (bld_prev_sync) {
+                    bld_glClientWaitSync(bld_prev_sync, 0x00000001u /* GL_SYNC_FLUSH_COMMANDS_BIT */, 80000000ULL);
+                    bld_glDeleteSync(bld_prev_sync);
+                }
+                bld_prev_sync = cur_sync;
+            }
+        } else {
+            if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, 0u);
+            uint32_t dummy_px = 0;
+            bld_glReadPixels(0, 0, 1, 1, 0x1908u, 0x1401u, &dummy_px);
+            if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
+            if (bld_glFlush) bld_glFlush();
+        }
         uint64_t t_end = bld_now_ns();
-        t_copy_ns = t_end - t_m1;
+        t_map_ns = t_end - t_m0;
         if (bld_prof_last_end_ns > 0) {
             bld_prof_sum_game_ns += (t_enter - bld_prof_last_end_ns);
             bld_prof_sum_map_ns += t_map_ns;
-            bld_prof_sum_copy_ns += t_copy_ns;
+            bld_prof_sum_copy_ns += 0;
             bld_prof_sum_total_ns += (t_end - bld_prof_last_end_ns);
             bld_prof_frames++;
         }
         bld_prof_last_end_ns = t_end;
         bld_frames_sent++;
         if (bld_frames_sent == 1 || bld_frames_sent == 2 || bld_frames_sent == 20 || (bld_frames_sent % 100 == 0)) {
-            fprintf(stderr, "[bld-gl] Frame #%d Zero-Copy AHB (%dx%d)\n", bld_frames_sent, bld_w, bld_h);
+            fprintf(stderr, "[bld-gl] Frame #%d Async Zero-Copy AHB (%dx%d)\n", bld_frames_sent, bld_w, bld_h);
             fflush(stderr);
         }
         return;
@@ -1055,6 +1105,14 @@ void glTexImage2D(unsigned int target, int level, int internalformat, int width,
     if (real_glTexImage2D) real_glTexImage2D(target, level, internalformat, width, height, border, format, type, data);
 }
 
+void glTexParameteri(unsigned int target, unsigned int pname, int param) {
+    /* Mali-G52 fillrate boost: downgrade trilinear (GL_LINEAR_MIPMAP_LINEAR) -> GL_LINEAR_MIPMAP_NEAREST */
+    if (pname == 0x2801u /* GL_TEXTURE_MIN_FILTER */ && param == 0x2703) {
+        param = 0x2701;
+    }
+    if (real_glTexParameteri) real_glTexParameteri(target, pname, param);
+}
+
 /* GLX compatibility stubs for SDL2 & Box32 */
 void* glXGetProcAddressARB(const unsigned char* procName) {
     if (!procName) return NULL;
@@ -1069,6 +1127,7 @@ void* glXGetProcAddressARB(const unsigned char* procName) {
     if (strcmp(name, "glCompileShader") == 0) return (void*)glCompileShader;
     if (strcmp(name, "glLinkProgram") == 0) return (void*)glLinkProgram;
     if (strcmp(name, "glTexImage2D") == 0) return (void*)glTexImage2D;
+    if (strcmp(name, "glTexParameteri") == 0) return (void*)glTexParameteri;
     bld_egl_ensure_init();
     if (bld_eglGetProcAddress) {
         void* p = bld_eglGetProcAddress(name);

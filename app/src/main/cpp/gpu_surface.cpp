@@ -43,9 +43,10 @@ typedef void (*pfn_glEGLImageTargetTexture2DOES)(GLenum target, GLeglImageOES im
 const char* kVertShader = R"(#version 300 es
 layout(location = 0) in vec2 aPos;
 layout(location = 1) in vec2 aUv;
+uniform float uFlipY;
 out vec2 vUv;
 void main() {
-    vUv = aUv;
+    vUv = vec2(aUv.x, mix(aUv.y, 1.0 - aUv.y, uFlipY));
     gl_Position = vec4(aPos, 0.0, 1.0);
 }
 )";
@@ -67,6 +68,7 @@ struct GpuState {
     EGLSurface surface = EGL_NO_SURFACE;
     EGLContext context = EGL_NO_CONTEXT;
     GLuint program = 0;
+    GLint uFlipYLoc = -1;
     GLuint tex = 0;
     GLuint vao = 0;
     GLuint vbo = 0;
@@ -131,6 +133,7 @@ void initQuadResourcesLocked() {
     glAttachShader(g_gpu.program, vs);
     glAttachShader(g_gpu.program, fs);
     glLinkProgram(g_gpu.program);
+    g_gpu.uFlipYLoc = glGetUniformLocation(g_gpu.program, "uFlipY");
     glDeleteShader(vs);
     glDeleteShader(fs);
 
@@ -520,6 +523,7 @@ Java_com_kaitrexx_brutallegend_NativeBridge_renderGpuFrame(JNIEnv* /*env*/, jobj
 
     if (activeTex != 0) {
         glUseProgram(g_gpu.program);
+        if (g_gpu.uFlipYLoc >= 0) glUniform1f(g_gpu.uFlipYLoc, g_gpu.useAhb ? 1.0f : 0.0f);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, activeTex);
         glBindVertexArray(g_gpu.vao);

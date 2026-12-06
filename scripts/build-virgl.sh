@@ -412,6 +412,26 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
         "   }\n"
     )
     rsrc = rsrc[:m_fn.start()] + ahb_helper + "\n" + m_fn.group(1) + hook + rsrc[m_fn.end():]
+    # Also hook vrend_renderer_blit_gl for 100% ASYNC fire-and-forget 1x1 blit trigger (zero CPU stall!)
+    m_bl = re.search(
+        r'(void\s+vrend_renderer_blit\s*\([^)]*\)\s*\{[^{}]*?dst_res\s*=\s*[^;]+;)',
+        rsrc,
+        re.S,
+    )
+    if m_bl:
+        blit_hook = (
+            "\n   if (dst_res && src_res && dst_res->base.width0 == 1 && dst_res->base.height0 == 1 && "
+            "src_res->gl_id != 0 && src_res->base.width0 >= 320 && src_res->base.height0 >= 240) {\n"
+            "      static int _ahb_bhits = 0;\n"
+            "      if (_ahb_bhits < 3) { fprintf(stderr, \"[virgl-ahb] ASYNC blit hit #%d: gl_id=%u %ux%u\\n\", "
+            "++_ahb_bhits, src_res->gl_id, src_res->base.width0, src_res->base.height0); fflush(stderr); }\n"
+            "      if (bld_ahb_present_texture(src_res->gl_id, (int)src_res->base.width0, (int)src_res->base.height0)) return;\n"
+            "   }\n"
+        )
+        rsrc = rsrc[:m_bl.end()] + blit_hook + rsrc[m_bl.end():]
+        print("Patched vrend_renderer.c: ASYNC 1x1 blit Zero-Copy hook inserted!")
+    else:
+        print("WARNING: vrend_renderer_blit pattern not found, keeping transfer_send_iov hook only")
     with open(rend_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(rsrc)
     print("Patched vrend_renderer.c: Stage 2 Zero-Copy AHardwareBuffer present hook inserted!")
