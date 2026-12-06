@@ -65,6 +65,9 @@ typedef void (*pfn_glReadPixels)(int, int, int, int, unsigned int, unsigned int,
 typedef void (*pfn_glFinish)(void);
 typedef void (*pfn_glFlush)(void);
 typedef const unsigned char* (*pfn_glGetString)(unsigned int);
+typedef void (*pfn_glBindFramebuffer)(unsigned int, unsigned int);
+typedef void (*pfn_glGetIntegerv)(unsigned int, int*);
+typedef unsigned int (*pfn_glGetError)(void);
 
 static int bld_egl_ready = 0;
 static int bld_egl_in_progress = 0;
@@ -81,6 +84,9 @@ static pfn_eglSwapBuffers bld_eglSwapBuffers = NULL;
 static pfn_glReadPixels bld_glReadPixels = NULL;
 static pfn_glFinish bld_glFinish = NULL;
 static pfn_glFlush bld_glFlush = NULL;
+static pfn_glBindFramebuffer bld_glBindFramebuffer = NULL;
+static pfn_glGetIntegerv bld_glGetIntegerv = NULL;
+static pfn_glGetError bld_glGetError = NULL;
 static int bld_sock_fd = -1;
 static uint8_t* bld_frame_buf = NULL;
 static size_t bld_frame_cap = 0;
@@ -265,6 +271,9 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         bld_glReadPixels = (pfn_glReadPixels)dlsym(h_gles, "glReadPixels");
         bld_glFinish = (pfn_glFinish)dlsym(h_gles, "glFinish");
         bld_glFlush = (pfn_glFlush)dlsym(h_gles, "glFlush");
+        bld_glBindFramebuffer = (pfn_glBindFramebuffer)dlsym(h_gles, "glBindFramebuffer");
+        bld_glGetIntegerv = (pfn_glGetIntegerv)dlsym(h_gles, "glGetIntegerv");
+        bld_glGetError = (pfn_glGetError)dlsym(h_gles, "glGetError");
         pfn_glGetString f_getStr = (pfn_glGetString)dlsym(h_gles, "glGetString");
 
         if (!f_getDisplay || !f_init || !f_bindAPI || !f_choose || !bld_eglCreatePbufferSurface || !f_ctx || !bld_eglMakeCurrent) {
@@ -404,8 +413,18 @@ static void bld_egl_swap_and_send(void) {
         bld_frame_cap = bld_frame_buf ? bytes : 0;
     }
 
+    int cur_fbo = 0;
+    unsigned int gl_err = 0;
     if (bld_frame_buf) {
+        if (bld_glGetIntegerv) bld_glGetIntegerv(0x8CA6u, &cur_fbo);
+        if (cur_fbo != 0 && bld_glBindFramebuffer) {
+            bld_glBindFramebuffer(0x8D40u, 0u);
+        }
         bld_glReadPixels(0, 0, bld_w, bld_h, 0x1908u, 0x1401u, bld_frame_buf);
+        if (bld_glGetError) gl_err = bld_glGetError();
+        if (cur_fbo != 0 && bld_glBindFramebuffer) {
+            bld_glBindFramebuffer(0x8D40u, (unsigned int)cur_fbo);
+        }
     }
 
     if (bld_eglSwapBuffers) bld_eglSwapBuffers(bld_egl_dpy, bld_egl_surf);
@@ -448,8 +467,8 @@ static void bld_egl_swap_and_send(void) {
             const uint8_t* p = bld_frame_buf + i * 4u;
             if (p[0] > 4 || p[1] > 4 || p[2] > 4) non_black++;
         }
-        fprintf(stderr, "[bld-egl] Frame #%d sent (%dx%d, sampledNonBlack=%zu)\n",
-                bld_frames_sent, bld_w, bld_h, non_black);
+        fprintf(stderr, "[bld-egl] Frame #%d sent (%dx%d, sampledNonBlack=%zu, fbo=%d, err=0x%x)\n",
+                bld_frames_sent, bld_w, bld_h, non_black, cur_fbo, gl_err);
         fflush(stderr);
     }
 }
@@ -566,6 +585,26 @@ for cpath in sorted(glob.glob(os.path.join(gl_dir, "*.c"))):
         with open(cpath, "w", encoding="utf-8", newline="\n") as f:
             f.write(cs)
 print(f"Total stat hooks installed: {len(hooked)}")
+
+# Enable real hardware extension probing in hardext.c using our already-current Mesa GLES 3.1 context
+hardext_path = os.path.join(glx_dir, "hardext.c")
+if os.path.exists(hardext_path):
+    with open(hardext_path, "r", encoding="utf-8") as f:
+        hx = f.read()
+    # Replace the early return inside `if (notest)` with fallthrough to glGetString(GL_EXTENSIONS)
+    hx2 = re.sub(
+        r'(if\s*\(\s*notest\s*\)\s*\{[^}]*Hardware test disabled[^}]*?)return\s*;',
+        r'\1/* BLD: EGL context already current, probing real GLES3 extensions! */',
+        hx,
+        count=1,
+        flags=re.S,
+    )
+    if hx2 != hx:
+        with open(hardext_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(hx2)
+        print("Patched glx/hardext.c to probe real GLES 3.1 extensions on current context!")
+    else:
+        print("Note: hardext.c notest pattern not matched; leaving unchanged.")
 PYEOF
 
 mkdir -p "$WORK_DIR/gl4es-build"
