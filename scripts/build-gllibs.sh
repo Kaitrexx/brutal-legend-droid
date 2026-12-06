@@ -832,9 +832,9 @@ int glXQueryExtension(void* dpy, int* errb, int* evb) {
     return 1;
 }
 
-void* glXGetCurrentContext(void) { return bld_egl_ctx; }
-void* glXGetCurrentDrawable(void) { return bld_egl_surf; }
-void* glXGetCurrentDisplay(void) { return bld_egl_dpy; }
+void* glXGetCurrentContext(void) { return bld_egl_ready ? (void*)(uintptr_t)0x1u : NULL; }
+unsigned long glXGetCurrentDrawable(void) { return bld_egl_ready ? 1ul : 0ul; }
+void* glXGetCurrentDisplay(void) { return NULL; }
 int glXMakeCurrent(void* dpy, unsigned long drawable, void* ctx) { (void)dpy; (void)drawable; (void)ctx; return 1; }
 void glXSwapBuffers(void* dpy, unsigned long drawable) { (void)dpy; (void)drawable; bld_egl_swap_and_send(); }
 void glXSwapIntervalEXT(void* dpy, unsigned long drawable, int interval) { (void)dpy; (void)drawable; (void)interval; }
