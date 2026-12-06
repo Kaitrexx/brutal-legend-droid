@@ -133,7 +133,10 @@ if [ ! -d "$WORK_DIR/virglrenderer/.git" ]; then
   git clone --depth 1 https://github.com/Container-On-Android/virglrenderer.git "$WORK_DIR/virglrenderer"
 fi
 
-# Defensive patches for Android GLES host (GBM optional + non-fatal EINVAL on Mali)
+# Defensive patches for Android GLES host:
+# - GBM optional (Android EGL surfaceless + GLES needs no GBM)
+# - Non-fatal dispatch errors (EINVAL=22, ENOTRECOVERABLE=131, etc.) in vrend_decode.c & vtest_renderer.c
+#   never drop the client Unix socket connection on Mali GLES 3.2
 python3 - "$WORK_DIR/virglrenderer/meson.build" << 'PYEOF'
 import os
 import re
@@ -155,7 +158,7 @@ if src != orig:
 else:
     print("virglrenderer/meson.build already has optional gbm_dep")
 
-# Patch vrend_decode.c: treat non-fatal GLES EINVAL (22) as 0 before error/abort check
+# Patch vrend_decode.c: suppress non-fatal GLES dispatch errors (EINVAL=22, ENOTRECOVERABLE=131, etc.)
 root_dir = os.path.dirname(p)
 dec_path = None
 for r, _, fs in os.walk(root_dir):
@@ -171,14 +174,23 @@ with open(dec_path, "r", encoding="utf-8") as f:
 m = re.search(r'(if\s*\(\s*ret\s*\)\s*\{[^{}]*failed to dispatch[^{}]*\})', dsrc, re.S)
 assert m, "failed to dispatch block not found in vrend_decode.c!"
 
-if "BLD_NONFATAL_EINVAL" not in dsrc:
-    guard = "if (ret == EINVAL || ret == -EINVAL) { ret = 0; /* BLD_NONFATAL_EINVAL */ }\n      "
+if "BLD_NONFATAL_DISPATCH" not in dsrc:
+    guard = (
+        "if (ret != 0 && ret != ENOMEM && ret != -ENOMEM) {\n"
+        "         static int _bld_skip_cnt = 0;\n"
+        "         if (_bld_skip_cnt < 25) {\n"
+        "            fprintf(stderr, \"[virgl-skip] non-fatal dispatch ret=%d (suppressed)\\n\", ret);\n"
+        "            _bld_skip_cnt++;\n"
+        "         }\n"
+        "         ret = 0; /* BLD_NONFATAL_DISPATCH */\n"
+        "      }\n      "
+    )
     dsrc = dsrc[:m.start()] + guard + dsrc[m.start():]
     with open(dec_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(dsrc)
-    print("Patched vrend_decode.c: non-fatal EINVAL guard inserted before dispatch error check!")
+    print("Patched vrend_decode.c: non-fatal dispatch guard inserted!")
 
-# Also ensure vtest_submit_cmd never kills client socket on EINVAL
+# Also ensure vtest_submit_cmd NEVER kills the client socket on non-fatal submit_cmd errors
 vtest_path = ""
 for r, _, fs in os.walk(root_dir):
     if "vtest_renderer.c" in fs:
@@ -190,13 +202,18 @@ if vtest_path and os.path.exists(vtest_path):
     if "BLD_NONFATAL_VTEST" not in vsrc:
         vsrc2 = re.sub(
             r'return\s+virgl_renderer_submit_cmd\(([^;]+)\);',
-            lambda mm: "{ int _r = virgl_renderer_submit_cmd(" + mm.group(1) + "); return (_r == EINVAL || _r == -EINVAL) ? 0 : _r; /* BLD_NONFATAL_VTEST */ }",
+            lambda mm: (
+                "{ int _r = virgl_renderer_submit_cmd(" + mm.group(1) + "); "
+                "if (_r != 0) { static int _vc = 0; if (_vc < 25) { "
+                "fprintf(stderr, \"[virgl-vtest] submit_cmd ret=%d -> continuing\\n\", _r); _vc++; } } "
+                "return 0; /* BLD_NONFATAL_VTEST */ }"
+            ),
             vsrc,
         )
         if vsrc2 != vsrc:
             with open(vtest_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(vsrc2)
-            print("Patched vtest_renderer.c: non-fatal EINVAL in vtest_submit_cmd!")
+            print("Patched vtest_renderer.c: non-fatal submit_cmd in vtest_submit_cmd!")
 PYEOF
 
 meson setup "$WORK_DIR/virgl-build" "$WORK_DIR/virglrenderer" \
