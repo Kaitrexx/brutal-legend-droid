@@ -5,52 +5,271 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK_DIR="$ROOT_DIR/.gllibs-build"
 OUT_DIR="$ROOT_DIR/app/src/main/assets/gllibs"
 
-rm -rf "$OUT_DIR" "$WORK_DIR/gl4es-build"
-mkdir -p "$WORK_DIR" "$OUT_DIR"
+rm -rf "$OUT_DIR" "$WORK_DIR/native-gl"
+mkdir -p "$WORK_DIR/native-gl" "$OUT_DIR"
 
-# 1) GL4ES -> libGL.so.1 (ARM64 glibc, NOX11 + NOEGL + GLX_STUBS + BLD EGL/IPC bridge)
-if [ ! -d "$WORK_DIR/gl4es/.git" ]; then
-  git clone --depth 1 https://github.com/ptitSeb/gl4es.git "$WORK_DIR/gl4es"
-fi
+# 1) Native Mesa Desktop OpenGL libGL.so.1 bridge (ARM64 glibc, EGL_OPENGL_API -> Mesa 24.2.8)
+#    Bypasses GL4ES completely: native Desktop OpenGL 3.3 Compatibility Profile, native FBO/BlitFBO,
+#    native YUV/LUMINANCE/R8 textures, native desktop GLSL, plus BLD EGL Pbuffer + IPC + Box32 32-bit string pool.
+python3 - "$WORK_DIR/native-gl" << 'PYEOF'
+import os, sys
 
-# Patch gl4es/src/gl + gl4es/src/glx with:
-# - ARM64 native Mesa EGL Pbuffer + BLD_GPU_SOCK frame sender (glFinish + glReadPixels BEFORE eglSwapBuffers!)
-# - Multi-threaded EGL context release (BLD_HINT_RELEASE_CONTEXT)
-# - Low-32-bit string pool for glGetString*, glXGetClientString, glXQueryServerString, glXQueryExtensionsString
-# - 5-second [bld-stat] heartbeat + stall thread/fd inspector
-python3 - "$WORK_DIR/gl4es/src" << 'PYEOF'
-import glob, os, re, sys
+out_dir = sys.argv[1]
 
-src_root = sys.argv[1]
-gl_dir = os.path.join(src_root, "gl")
-glx_dir = os.path.join(src_root, "glx")
-hint_path = os.path.join(gl_dir, "hint.c")
-with open(hint_path, "r", encoding="utf-8") as f:
-    src = f.read()
+# Symbols implemented directly in mesa_gl_bridge.c (excluded from ASM trampolines)
+CUSTOM_SYMS = {
+    "glHint", "glGetString", "glGetStringi",
+    "glClear", "glDrawArrays", "glDrawElements", "glDrawRangeElements",
+    "glCompileShader", "glLinkProgram", "glTexImage2D",
+}
 
-if "BLD_HINT_INIT_CONTEXT" not in src:
-    bridge = r'''
-#include <dirent.h>
+# Comprehensive OpenGL 1.1 - 3.3 + ARB/EXT symbol list for direct dlsym() / Box32 wrappedlibgl
+GL_SYMS = sorted(set([
+    # GL 1.0 / 1.1 core
+    "glAccum", "glAlphaFunc", "glAreTexturesResident", "glArrayElement", "glBegin",
+    "glBindTexture", "glBitmap", "glBlendFunc", "glCallList", "glCallLists",
+    "glClearAccum", "glClearColor", "glClearDepth", "glClearIndex", "glClearStencil",
+    "glClipPlane", "glColor3b", "glColor3bv", "glColor3d", "glColor3dv", "glColor3f",
+    "glColor3fv", "glColor3i", "glColor3iv", "glColor3s", "glColor3sv", "glColor3ub",
+    "glColor3ubv", "glColor3ui", "glColor3uiv", "glColor3us", "glColor3usv",
+    "glColor4b", "glColor4bv", "glColor4d", "glColor4dv", "glColor4f", "glColor4fv",
+    "glColor4i", "glColor4iv", "glColor4s", "glColor4sv", "glColor4ub", "glColor4ubv",
+    "glColor4ui", "glColor4uiv", "glColor4us", "glColor4usv", "glColorMask",
+    "glColorMaterial", "glColorPointer", "glCopyPixels", "glCopyTexImage1D",
+    "glCopyTexImage2D", "glCopyTexSubImage1D", "glCopyTexSubImage2D", "glCullFace",
+    "glDeleteLists", "glDeleteTextures", "glDepthFunc", "glDepthMask", "glDepthRange",
+    "glDisable", "glDisableClientState", "glDrawBuffer", "glDrawPixels", "glEdgeFlag",
+    "glEdgeFlagPointer", "glEdgeFlagv", "glEnable", "glEnableClientState", "glEnd",
+    "glEndList", "glEvalCoord1d", "glEvalCoord1dv", "glEvalCoord1f", "glEvalCoord1fv",
+    "glEvalCoord2d", "glEvalCoord2dv", "glEvalCoord2f", "glEvalCoord2fv",
+    "glEvalMesh1", "glEvalMesh2", "glEvalPoint1", "glEvalPoint2", "glFeedbackBuffer",
+    "glFinish", "glFlush", "glFogf", "glFogfv", "glFogi", "glFogiv", "glFrontFace",
+    "glFrustum", "glGenLists", "glGenTextures", "glGetBooleanv", "glGetClipPlane",
+    "glGetDoublev", "glGetError", "glGetFloatv", "glGetIntegerv", "glGetLightfv",
+    "glGetLightiv", "glGetMapdv", "glGetMapfv", "glGetMapiv", "glGetMaterialfv",
+    "glGetMaterialiv", "glGetPixelMapfv", "glGetPixelMapuiv", "glGetPixelMapusv",
+    "glGetPointerv", "glGetPolygonStipple", "glGetTexEnvfv", "glGetTexEnviv",
+    "glGetTexGendv", "glGetTexGenfv", "glGetTexGeniv", "glGetTexImage",
+    "glGetTexLevelParameterfv", "glGetTexLevelParameteriv", "glGetTexParameterfv",
+    "glGetTexParameteriv", "glIndexMask", "glIndexPointer", "glIndexd", "glIndexdv",
+    "glIndexf", "glIndexfv", "glIndexi", "glIndexiv", "glIndexs", "glIndexsv",
+    "glIndexub", "glIndexubv", "glInitNames", "glInterleavedArrays", "glIsEnabled",
+    "glIsList", "glIsTexture", "glLightModelf", "glLightModelfv", "glLightModeli",
+    "glLightModeliv", "glLightf", "glLightfv", "glLighti", "glLightiv", "glLineStipple",
+    "glLineWidth", "glListBase", "glLoadIdentity", "glLoadMatrixd", "glLoadMatrixf",
+    "glLoadName", "glLogicOp", "glMap1d", "glMap1f", "glMap2d", "glMap2f",
+    "glMapGrid1d", "glMapGrid1f", "glMapGrid2d", "glMapGrid2f", "glMaterialf",
+    "glMaterialfv", "glMateriali", "glMaterialiv", "glMatrixMode", "glMultMatrixd",
+    "glMultMatrixf", "glNewList", "glNormal3b", "glNormal3bv", "glNormal3d",
+    "glNormal3dv", "glNormal3f", "glNormal3fv", "glNormal3i", "glNormal3iv",
+    "glNormal3s", "glNormal3sv", "glNormalPointer", "glOrtho", "glPassThrough",
+    "glPixelMapfv", "glPixelMapuiv", "glPixelMapusv", "glPixelStoref", "glPixelStorei",
+    "glPixelTransferf", "glPixelTransferi", "glPixelZoom", "glPointSize", "glPolygonMode",
+    "glPolygonOffset", "glPolygonStipple", "glPopAttrib", "glPopClientAttrib",
+    "glPopMatrix", "glPopName", "glPrioritizeTextures", "glPushAttrib",
+    "glPushClientAttrib", "glPushMatrix", "glPushName", "glRasterPos2d", "glRasterPos2dv",
+    "glRasterPos2f", "glRasterPos2fv", "glRasterPos2i", "glRasterPos2iv", "glRasterPos2s",
+    "glRasterPos2sv", "glRasterPos3d", "glRasterPos3dv", "glRasterPos3f", "glRasterPos3fv",
+    "glRasterPos3i", "glRasterPos3iv", "glRasterPos3s", "glRasterPos3sv", "glRasterPos4d",
+    "glRasterPos4dv", "glRasterPos4f", "glRasterPos4fv", "glRasterPos4i", "glRasterPos4iv",
+    "glRasterPos4s", "glRasterPos4sv", "glReadBuffer", "glReadPixels", "glRectd",
+    "glRectdv", "glRectf", "glRectfv", "glRecti", "glRectiv", "glRects", "glRectsv",
+    "glRenderMode", "glRotated", "glRotatef", "glScaled", "glScalef", "glScissor",
+    "glSelectBuffer", "glShadeModel", "glStencilFunc", "glStencilMask", "glStencilOp",
+    "glTexCoord1d", "glTexCoord1dv", "glTexCoord1f", "glTexCoord1fv", "glTexCoord1i",
+    "glTexCoord1iv", "glTexCoord1s", "glTexCoord1sv", "glTexCoord2d", "glTexCoord2dv",
+    "glTexCoord2f", "glTexCoord2fv", "glTexCoord2i", "glTexCoord2iv", "glTexCoord2s",
+    "glTexCoord2sv", "glTexCoord3d", "glTexCoord3dv", "glTexCoord3f", "glTexCoord3fv",
+    "glTexCoord3i", "glTexCoord3iv", "glTexCoord3s", "glTexCoord3sv", "glTexCoord4d",
+    "glTexCoord4dv", "glTexCoord4f", "glTexCoord4fv", "glTexCoord4i", "glTexCoord4iv",
+    "glTexCoord4s", "glTexCoord4sv", "glTexCoordPointer", "glTexEnvf", "glTexEnvfv",
+    "glTexEnvi", "glTexEnviv", "glTexGend", "glTexGendv", "glTexGenf", "glTexGenfv",
+    "glTexGeni", "glTexGeniv", "glTexImage1D", "glTexParameterf", "glTexParameterfv",
+    "glTexParameteri", "glTexParameteriv", "glTexSubImage1D", "glTexSubImage2D",
+    "glTranslated", "glTranslatef", "glVertex2d", "glVertex2dv", "glVertex2f",
+    "glVertex2fv", "glVertex2i", "glVertex2iv", "glVertex2s", "glVertex2sv",
+    "glVertex3d", "glVertex3dv", "glVertex3f", "glVertex3fv", "glVertex3i",
+    "glVertex3iv", "glVertex3s", "glVertex3sv", "glVertex4d", "glVertex4dv",
+    "glVertex4f", "glVertex4fv", "glVertex4i", "glVertex4iv", "glVertex4s",
+    "glVertex4sv", "glVertexPointer", "glViewport",
+    # GL 1.2 - 1.5
+    "glBlendColor", "glBlendEquation", "glTexImage3D", "glTexSubImage3D",
+    "glCopyTexSubImage3D", "glActiveTexture", "glActiveTextureARB", "glClientActiveTexture",
+    "glClientActiveTextureARB", "glSampleCoverage", "glCompressedTexImage3D",
+    "glCompressedTexImage2D", "glCompressedTexImage1D", "glCompressedTexSubImage3D",
+    "glCompressedTexSubImage2D", "glCompressedTexSubImage1D", "glGetCompressedTexImage",
+    "glMultiTexCoord1f", "glMultiTexCoord2f", "glMultiTexCoord2fv", "glMultiTexCoord3f",
+    "glMultiTexCoord4f", "glMultiTexCoord4fv", "glMultiTexCoord2fARB", "glMultiTexCoord4fARB",
+    "glBlendFuncSeparate", "glMultiDrawArrays", "glMultiDrawElements", "glPointParameterf",
+    "glPointParameterfv", "glPointParameteri", "glPointParameteriv", "glFogCoordf",
+    "glFogCoordfv", "glFogCoordPointer", "glSecondaryColor3f", "glSecondaryColor3ub",
+    "glSecondaryColorPointer", "glWindowPos2i", "glWindowPos2f", "glGenQueries",
+    "glDeleteQueries", "glIsQuery", "glBeginQuery", "glEndQuery", "glGetQueryiv",
+    "glGetQueryObjectiv", "glGetQueryObjectuiv", "glBindBuffer", "glDeleteBuffers",
+    "glGenBuffers", "glIsBuffer", "glBufferData", "glBufferSubData", "glGetBufferSubData",
+    "glMapBuffer", "glUnmapBuffer", "glGetBufferParameteriv", "glGetBufferPointerv",
+    "glBindBufferARB", "glDeleteBuffersARB", "glGenBuffersARB", "glIsBufferARB",
+    "glBufferDataARB", "glBufferSubDataARB", "glGetBufferSubDataARB", "glMapBufferARB",
+    "glUnmapBufferARB", "glGetBufferParameterivARB", "glGetBufferPointervARB",
+    # GL 2.0 - 2.1
+    "glBlendEquationSeparate", "glDrawBuffers", "glDrawBuffersARB", "glStencilOpSeparate",
+    "glStencilFuncSeparate", "glStencilMaskSeparate", "glAttachShader", "glBindAttribLocation",
+    "glCreateProgram", "glCreateShader", "glDeleteProgram", "glDeleteShader",
+    "glDetachShader", "glDisableVertexAttribArray", "glEnableVertexAttribArray",
+    "glGetActiveAttrib", "glGetActiveUniform", "glGetAttachedShaders", "glGetAttribLocation",
+    "glGetProgramiv", "glGetProgramInfoLog", "glGetShaderiv", "glGetShaderInfoLog",
+    "glGetShaderSource", "glGetUniformLocation", "glGetUniformfv", "glGetUniformiv",
+    "glGetVertexAttribdv", "glGetVertexAttribfv", "glGetVertexAttribiv",
+    "glGetVertexAttribPointerv", "glIsProgram", "glIsShader", "glShaderSource",
+    "glUseProgram", "glUniform1f", "glUniform2f", "glUniform3f", "glUniform4f",
+    "glUniform1i", "glUniform2i", "glUniform3i", "glUniform4i", "glUniform1fv",
+    "glUniform2fv", "glUniform3fv", "glUniform4fv", "glUniform1iv", "glUniform2iv",
+    "glUniform3iv", "glUniform4iv", "glUniformMatrix2fv", "glUniformMatrix3fv",
+    "glUniformMatrix4fv", "glUniformMatrix2x3fv", "glUniformMatrix3x2fv",
+    "glUniformMatrix2x4fv", "glUniformMatrix4x2fv", "glUniformMatrix3x4fv",
+    "glUniformMatrix4x3fv", "glValidateProgram", "glVertexAttrib1f", "glVertexAttrib2f",
+    "glVertexAttrib3f", "glVertexAttrib4f", "glVertexAttrib4fv", "glVertexAttrib4ubv",
+    "glVertexAttribPointer",
+    # GL 3.0 - 3.3 + FBO / VAO / Sync / Instancing
+    "glIsRenderbuffer", "glBindRenderbuffer", "glDeleteRenderbuffers", "glGenRenderbuffers",
+    "glRenderbufferStorage", "glGetRenderbufferParameteriv", "glIsFramebuffer",
+    "glBindFramebuffer", "glDeleteFramebuffers", "glGenFramebuffers",
+    "glCheckFramebufferStatus", "glFramebufferTexture1D", "glFramebufferTexture2D",
+    "glFramebufferTexture3D", "glFramebufferRenderbuffer",
+    "glGetFramebufferAttachmentParameteriv", "glGenerateMipmap", "glBlitFramebuffer",
+    "glRenderbufferStorageMultisample", "glFramebufferTextureLayer",
+    "glIsRenderbufferEXT", "glBindRenderbufferEXT", "glDeleteRenderbuffersEXT",
+    "glGenRenderbuffersEXT", "glRenderbufferStorageEXT", "glGetRenderbufferParameterivEXT",
+    "glIsFramebufferEXT", "glBindFramebufferEXT", "glDeleteFramebuffersEXT",
+    "glGenFramebuffersEXT", "glCheckFramebufferStatusEXT", "glFramebufferTexture1DEXT",
+    "glFramebufferTexture2DEXT", "glFramebufferTexture3DEXT", "glFramebufferRenderbufferEXT",
+    "glGetFramebufferAttachmentParameterivEXT", "glGenerateMipmapEXT",
+    "glBlitFramebufferEXT", "glRenderbufferStorageMultisampleEXT",
+    "glBindVertexArray", "glDeleteVertexArrays", "glGenVertexArrays", "glIsVertexArray",
+    "glMapBufferRange", "glFlushMappedBufferRange", "glClearBufferiv", "glClearBufferuiv",
+    "glClearBufferfv", "glClearBufferfi", "glColorMaski", "glGetBooleani_v",
+    "glGetIntegeri_v", "glEnablei", "glDisablei", "glIsEnabledi", "glBeginTransformFeedback",
+    "glEndTransformFeedback", "glBindBufferRange", "glBindBufferBase", "glClampColor",
+    "glBeginConditionalRender", "glEndConditionalRender", "glVertexAttribIPointer",
+    "glBindFragDataLocation", "glGetFragDataLocation", "glUniform1ui", "glUniform2ui",
+    "glUniform3ui", "glUniform4ui", "glUniform1uiv", "glUniform2uiv", "glUniform3uiv",
+    "glUniform4uiv", "glDrawArraysInstanced", "glDrawElementsInstanced", "glTexBuffer",
+    "glPrimitiveRestartIndex", "glCopyBufferSubData", "glGetUniformIndices",
+    "glGetActiveUniformsiv", "glGetUniformBlockIndex", "glGetActiveUniformBlockiv",
+    "glGetActiveUniformBlockName", "glUniformBlockBinding", "glDrawElementsBaseVertex",
+    "glDrawRangeElementsBaseVertex", "glDrawElementsInstancedBaseVertex",
+    "glMultiDrawElementsBaseVertex", "glProvokingVertex", "glFenceSync", "glIsSync",
+    "glDeleteSync", "glClientWaitSync", "glWaitSync", "glGetInteger64v", "glGetSynciv",
+    "glTexImage2DMultisample", "glTexImage3DMultisample", "glGetMultisamplefv",
+    "glSampleMaski", "glGenSamplers", "glDeleteSamplers", "glIsSampler", "glBindSampler",
+    "glSamplerParameteri", "glSamplerParameterf", "glSamplerParameteriv",
+    "glSamplerParameterfv", "glVertexAttribDivisor", "glQueryCounter",
+    "glGetQueryObjecti64v", "glGetQueryObjectui64v",
+    # ARB shader objects / program (old GL 2.0 games)
+    "glDeleteObjectARB", "glGetHandleARB", "glDetachObjectARB", "glCreateShaderObjectARB",
+    "glShaderSourceARB", "glCompileShaderARB", "glCreateProgramObjectARB",
+    "glAttachObjectARB", "glLinkProgramARB", "glUseProgramObjectARB", "glValidateProgramARB",
+    "glUniform1fARB", "glUniform2fARB", "glUniform3fARB", "glUniform4fARB",
+    "glUniform1iARB", "glUniform2iARB", "glUniform3iARB", "glUniform4iARB",
+    "glUniform1fvARB", "glUniform2fvARB", "glUniform3fvARB", "glUniform4fvARB",
+    "glUniform1ivARB", "glUniform2ivARB", "glUniform3ivARB", "glUniform4ivARB",
+    "glUniformMatrix2fvARB", "glUniformMatrix3fvARB", "glUniformMatrix4fvARB",
+    "glGetObjectParameterfvARB", "glGetObjectParameterivARB", "glGetInfoLogARB",
+    "glGetAttachedObjectsARB", "glGetUniformLocationARB", "glGetActiveUniformARB",
+    "glGetUniformfvARB", "glGetUniformivARB", "glGetShaderSourceARB",
+    "glBindAttribLocationARB", "glGetActiveAttribARB", "glGetAttribLocationARB",
+    "glVertexAttribPointerARB", "glEnableVertexAttribArrayARB", "glDisableVertexAttribArrayARB",
+    "glProgramStringARB", "glBindProgramARB", "glDeleteProgramsARB", "glGenProgramsARB",
+    "glProgramEnvParameter4fARB", "glProgramEnvParameter4fvARB",
+    "glProgramLocalParameter4fARB", "glProgramLocalParameter4fvARB",
+    "glCompressedTexImage2DARB", "glCompressedTexSubImage2DARB",
+]) - CUSTOM_SYMS)
+
+asm_lines = [
+    ".text",
+    ".align 2",
+    "_bld_lazy_resolve:",
+    "    stp  x29, x30, [sp, #-240]!",
+    "    mov  x29, sp",
+    "    stp  x0,  x1,  [sp, #16]",
+    "    stp  x2,  x3,  [sp, #32]",
+    "    stp  x4,  x5,  [sp, #48]",
+    "    stp  x6,  x7,  [sp, #64]",
+    "    str  x8,       [sp, #80]",
+    "    stp  q0,  q1,  [sp, #96]",
+    "    stp  q2,  q3,  [sp, #128]",
+    "    stp  q4,  q5,  [sp, #160]",
+    "    stp  q6,  q7,  [sp, #192]",
+    "    mov  x0,  x16",
+    "    mov  x1,  x17",
+    "    bl   bld_resolve_gl_sym",
+    "    mov  x16, x0",
+    "    ldp  q6,  q7,  [sp, #192]",
+    "    ldp  q4,  q5,  [sp, #160]",
+    "    ldp  q2,  q3,  [sp, #128]",
+    "    ldp  q0,  q1,  [sp, #96]",
+    "    ldr  x8,       [sp, #80]",
+    "    ldp  x6,  x7,  [sp, #64]",
+    "    ldp  x4,  x5,  [sp, #48]",
+    "    ldp  x2,  x3,  [sp, #32]",
+    "    ldp  x0,  x1,  [sp, #16]",
+    "    ldp  x29, x30, [sp], #240",
+    "    cbz  x16, 9f",
+    "    br   x16",
+    "9:  ret",
+    "",
+]
+
+for sym in GL_SYMS:
+    asm_lines.extend([
+        f".globl {sym}",
+        f".type {sym}, %function",
+        f"{sym}:",
+        f"    adrp x16, _p_{sym}",
+        f"    ldr  x16, [x16, :lo12:_p_{sym}]",
+        f"    cbz  x16, 1f",
+        f"    br   x16",
+        f"1:  adrp x16, _s_{sym}",
+        f"    add  x16, x16, :lo12:_s_{sym}",
+        f"    adrp x17, _p_{sym}",
+        f"    add  x17, x17, :lo12:_p_{sym}",
+        f"    b    _bld_lazy_resolve",
+        f".size {sym}, .-{sym}",
+    ])
+
+asm_lines.append("")
+asm_lines.append(".section .rodata")
+for sym in GL_SYMS:
+    asm_lines.append(f'_s_{sym}: .asciz "{sym}"')
+
+asm_lines.append("")
+asm_lines.append(".bss")
+asm_lines.append(".align 3")
+for sym in GL_SYMS:
+    asm_lines.append(f".local _p_{sym}")
+    asm_lines.append(f"_p_{sym}: .quad 0")
+
+with open(os.path.join(out_dir, "mesa_gl_trampolines.S"), "w", encoding="utf-8", newline="\n") as f:
+    f.write("\n".join(asm_lines) + "\n")
+
+c_src = r'''
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
 
 #define BLD_HINT_INIT_CONTEXT    0xB1D00001u
 #define BLD_HINT_SWAP_BUFFERS    0xB1D00002u
 #define BLD_HINT_RELEASE_CONTEXT 0xB1D00003u
-
-extern void initialize_gl4es(void);
-extern void APIENTRY_GL4ES gl4es_glFlush(void);
-extern void APIENTRY_GL4ES gl4es_glFinish(void);
 
 typedef void* (*pfn_eglGetDisplay)(void*);
 typedef unsigned int (*pfn_eglInitialize)(void*, int*, int*);
@@ -62,10 +281,21 @@ typedef void* (*pfn_eglCreateContext)(void*, void*, void*, const int*);
 typedef unsigned int (*pfn_eglMakeCurrent)(void*, void*, void*, void*);
 typedef unsigned int (*pfn_eglSwapBuffers)(void*, void*);
 typedef int (*pfn_eglGetError)(void);
+typedef void* (*pfn_eglGetProcAddress)(const char*);
+
+typedef void (*pfn_glHint)(unsigned int, unsigned int);
+typedef const unsigned char* (*pfn_glGetString)(unsigned int);
+typedef const unsigned char* (*pfn_glGetStringi)(unsigned int, unsigned int);
+typedef void (*pfn_glClear)(unsigned int);
+typedef void (*pfn_glDrawArrays)(unsigned int, int, int);
+typedef void (*pfn_glDrawElements)(unsigned int, int, unsigned int, const void*);
+typedef void (*pfn_glDrawRangeElements)(unsigned int, unsigned int, unsigned int, int, unsigned int, const void*);
+typedef void (*pfn_glCompileShader)(unsigned int);
+typedef void (*pfn_glLinkProgram)(unsigned int);
+typedef void (*pfn_glTexImage2D)(unsigned int, int, int, int, int, int, unsigned int, unsigned int, const void*);
 typedef void (*pfn_glReadPixels)(int, int, int, int, unsigned int, unsigned int, void*);
 typedef void (*pfn_glFinish)(void);
 typedef void (*pfn_glFlush)(void);
-typedef const unsigned char* (*pfn_glGetString)(unsigned int);
 typedef void (*pfn_glBindFramebuffer)(unsigned int, unsigned int);
 typedef void (*pfn_glGetIntegerv)(unsigned int, int*);
 typedef unsigned int (*pfn_glGetError)(void);
@@ -76,110 +306,45 @@ static void* bld_egl_dpy = NULL;
 static void* bld_egl_cfg = NULL;
 static void* bld_egl_surf = NULL;
 static void* bld_egl_ctx = NULL;
-static int bld_w = 1280;
-static int bld_h = 720;
 static pfn_eglCreatePbufferSurface bld_eglCreatePbufferSurface = NULL;
 static pfn_eglDestroySurface bld_eglDestroySurface = NULL;
 static pfn_eglMakeCurrent bld_eglMakeCurrent = NULL;
 static pfn_eglSwapBuffers bld_eglSwapBuffers = NULL;
+static pfn_eglGetProcAddress bld_eglGetProcAddress = NULL;
+
+static pfn_glHint real_glHint = NULL;
+static pfn_glGetString real_glGetString = NULL;
+static pfn_glGetStringi real_glGetStringi = NULL;
+static pfn_glClear real_glClear = NULL;
+static pfn_glDrawArrays real_glDrawArrays = NULL;
+static pfn_glDrawElements real_glDrawElements = NULL;
+static pfn_glDrawRangeElements real_glDrawRangeElements = NULL;
+static pfn_glCompileShader real_glCompileShader = NULL;
+static pfn_glLinkProgram real_glLinkProgram = NULL;
+static pfn_glTexImage2D real_glTexImage2D = NULL;
 static pfn_glReadPixels bld_glReadPixels = NULL;
 static pfn_glFinish bld_glFinish = NULL;
 static pfn_glFlush bld_glFlush = NULL;
 static pfn_glBindFramebuffer bld_glBindFramebuffer = NULL;
 static pfn_glGetIntegerv bld_glGetIntegerv = NULL;
 static pfn_glGetError bld_glGetError = NULL;
+
+static int bld_w = 1280;
+static int bld_h = 720;
 static int bld_sock_fd = -1;
 static uint8_t* bld_frame_buf = NULL;
 static size_t bld_frame_cap = 0;
 static int bld_frames_sent = 0;
-
-volatile unsigned long bld_cnt_clear = 0;
-volatile unsigned long bld_cnt_draw = 0;
-volatile unsigned long bld_cnt_shader = 0;
-volatile unsigned long bld_cnt_link = 0;
-volatile unsigned long bld_cnt_tex = 0;
 static int bld_stat_started = 0;
+static volatile int bld_last_nonzero_fbo = 0;
 
-static void bld_dump_stall_info(void) {
-    fprintf(stderr, "[bld-stall] === THREADS (/proc/self/task) ===\n");
-    DIR* d = opendir("/proc/self/task");
-    if (d) {
-        struct dirent* de;
-        while ((de = readdir(d)) != NULL) {
-            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-            char p_stat[128], p_wchan[128], buf[256], wchan[128];
-            snprintf(p_stat, sizeof(p_stat), "/proc/self/task/%s/stat", de->d_name);
-            snprintf(p_wchan, sizeof(p_wchan), "/proc/self/task/%s/wchan", de->d_name);
-            buf[0] = 0; wchan[0] = 0;
-            FILE* f = fopen(p_stat, "r");
-            if (f) { if (fgets(buf, sizeof(buf), f)) {} fclose(f); }
-            f = fopen(p_wchan, "r");
-            if (f) { if (fgets(wchan, sizeof(wchan), f)) {} fclose(f); }
-            char* rp = strrchr(buf, ')');
-            char state = '?';
-            unsigned long utime = 0, stime = 0;
-            if (rp) {
-                char st_ch = '?';
-                unsigned long dummy = 0;
-                sscanf(rp + 2, "%c %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu",
-                       &st_ch, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy,
-                       &dummy, &dummy, &dummy, &dummy, &utime, &stime);
-                state = st_ch;
-            }
-            fprintf(stderr, "[bld-stall] tid=%s state=%c utime=%lu stime=%lu wchan=%s\n",
-                    de->d_name, state, utime, stime, wchan[0] ? wchan : "?");
-        }
-        closedir(d);
-    }
-    fprintf(stderr, "[bld-stall] === OPEN FDS (/proc/self/fd) ===\n");
-    d = opendir("/proc/self/fd");
-    if (d) {
-        struct dirent* de;
-        while ((de = readdir(d)) != NULL) {
-            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-            char p_fd[128], target[256];
-            snprintf(p_fd, sizeof(p_fd), "/proc/self/fd/%s", de->d_name);
-            ssize_t n = readlink(p_fd, target, sizeof(target) - 1);
-            if (n > 0) {
-                target[n] = 0;
-                fprintf(stderr, "[bld-stall] fd=%s -> %s\n", de->d_name, target);
-            }
-        }
-        closedir(d);
-    }
-    fflush(stderr);
-}
+static volatile unsigned long bld_cnt_clear = 0;
+static volatile unsigned long bld_cnt_draw = 0;
+static volatile unsigned long bld_cnt_shader = 0;
+static volatile unsigned long bld_cnt_link = 0;
+static volatile unsigned long bld_cnt_tex = 0;
 
-static void* bld_stat_thread(void* arg) {
-    (void)arg;
-    time_t t0 = time(NULL);
-    unsigned long prev_sig = 0;
-    int stall_ticks = 0;
-    int dumped = 0;
-    while (1) {
-        sleep(5);
-        int dt = (int)(time(NULL) - t0);
-        unsigned long cur_sig = bld_cnt_clear + bld_cnt_draw + bld_cnt_shader + bld_cnt_link + bld_cnt_tex + (unsigned long)bld_frames_sent;
-        fprintf(stderr, "[bld-stat] +%ds | clear=%lu draw=%lu shader=%lu link=%lu tex=%lu swap=%d\n",
-                dt, bld_cnt_clear, bld_cnt_draw, bld_cnt_shader, bld_cnt_link, bld_cnt_tex, bld_frames_sent);
-        fflush(stderr);
-        if (bld_cnt_tex >= 100 && cur_sig == prev_sig) {
-            stall_ticks++;
-            if (stall_ticks == 3 && !dumped) {
-                dumped = 1;
-                bld_dump_stall_info();
-            } else if (stall_ticks == 6) {
-                bld_dump_stall_info();
-            }
-        } else {
-            stall_ticks = 0;
-        }
-        prev_sig = cur_sig;
-    }
-    return NULL;
-}
-
-/* Low-32-bit string pool for Box32: libGL.so.1 .bss is mapped < 4GB, with low-mmap fallback */
+/* Low-32-bit string pool for Box32: prevents SIGABRT on >4GB string pointers */
 #define BLD_STR_POOL_SIZE (256 * 1024)
 #define BLD_STR_CACHE_MAX 256
 static char bld_str_bss_pool[BLD_STR_POOL_SIZE];
@@ -207,7 +372,7 @@ static char* bld_get_low_pool(void) {
     return NULL;
 }
 
-const unsigned char* bld_to_32bit_str(const unsigned char* s) {
+static const unsigned char* bld_to_32bit_str(const unsigned char* s) {
     if (!s || (uintptr_t)s <= 0xFFFFFFFFULL) return s;
     const char* cs = (const char*)s;
     for (int i = 0; i < bld_str_cache_count; i++) {
@@ -231,6 +396,19 @@ const unsigned char* bld_to_32bit_str(const unsigned char* s) {
     return (const unsigned char*)dst;
 }
 
+static void* bld_stat_thread(void* arg) {
+    (void)arg;
+    time_t t0 = time(NULL);
+    while (1) {
+        sleep(5);
+        int dt = (int)(time(NULL) - t0);
+        fprintf(stderr, "[bld-stat] +%ds | clear=%lu draw=%lu shader=%lu link=%lu tex=%lu swap=%d\n",
+                dt, bld_cnt_clear, bld_cnt_draw, bld_cnt_shader, bld_cnt_link, bld_cnt_tex, bld_frames_sent);
+        fflush(stderr);
+    }
+    return NULL;
+}
+
 static void bld_egl_init_and_bind(unsigned int mode) {
     int req_w = (int)((mode >> 16) & 0xFFFFu);
     int req_h = (int)(mode & 0xFFFFu);
@@ -244,6 +422,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
             bld_h = req_h;
         }
 
+        setvbuf(stdout, NULL, _IONBF, 0);
         const char* td = getenv("TMPDIR");
         if (td && td[0]) {
             char cdir[256];
@@ -252,16 +431,11 @@ static void bld_egl_init_and_bind(unsigned int mode) {
             setenv("MESA_SHADER_CACHE_DIR", cdir, 0);
             setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
         }
+
+        dlopen("libglapi.so.0", RTLD_NOW | RTLD_GLOBAL);
         void* h_egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
         if (!h_egl) {
-            fprintf(stderr, "[bld-egl] dlopen(libEGL.so.1) failed: %s\n", dlerror());
-            fflush(stderr);
-            bld_egl_in_progress = 0;
-            return;
-        }
-        void* h_gles = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_GLOBAL);
-        if (!h_gles) {
-            fprintf(stderr, "[bld-egl] dlopen(libGLESv2.so.2) failed: %s\n", dlerror());
+            fprintf(stderr, "[bld-gl] dlopen(libEGL.so.1) failed: %s\n", dlerror());
             fflush(stderr);
             bld_egl_in_progress = 0;
             return;
@@ -277,92 +451,107 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         pfn_eglGetError f_err = (pfn_eglGetError)dlsym(h_egl, "eglGetError");
         bld_eglMakeCurrent = (pfn_eglMakeCurrent)dlsym(h_egl, "eglMakeCurrent");
         bld_eglSwapBuffers = (pfn_eglSwapBuffers)dlsym(h_egl, "eglSwapBuffers");
-        bld_glReadPixels = (pfn_glReadPixels)dlsym(h_gles, "glReadPixels");
-        bld_glFinish = (pfn_glFinish)dlsym(h_gles, "glFinish");
-        bld_glFlush = (pfn_glFlush)dlsym(h_gles, "glFlush");
-        bld_glBindFramebuffer = (pfn_glBindFramebuffer)dlsym(h_gles, "glBindFramebuffer");
-        bld_glGetIntegerv = (pfn_glGetIntegerv)dlsym(h_gles, "glGetIntegerv");
-        bld_glGetError = (pfn_glGetError)dlsym(h_gles, "glGetError");
-        pfn_glGetString f_getStr = (pfn_glGetString)dlsym(h_gles, "glGetString");
+        bld_eglGetProcAddress = (pfn_eglGetProcAddress)dlsym(h_egl, "eglGetProcAddress");
 
-        if (!f_getDisplay || !f_init || !f_bindAPI || !f_choose || !bld_eglCreatePbufferSurface || !f_ctx || !bld_eglMakeCurrent) {
-            fprintf(stderr, "[bld-egl] Missing core EGL symbols!\n");
+        if (!f_getDisplay || !f_init || !f_bindAPI || !f_choose || !bld_eglCreatePbufferSurface || !f_ctx || !bld_eglMakeCurrent || !bld_eglGetProcAddress) {
+            fprintf(stderr, "[bld-gl] Missing core EGL symbols!\n");
             fflush(stderr);
             bld_egl_in_progress = 0;
             return;
         }
-
-        /* Run GL4ES hardware probe FIRST: GetHardwareExtensions() calls eglTerminate()
-           on EGL_DEFAULT_DISPLAY, which would destroy our Pbuffer/context if created earlier! */
-        setvbuf(stdout, NULL, _IONBF, 0);
-        setenv("LIBGL_GLES", "libGLESv2.so.2", 0);
-        setenv("LIBGL_EGL", "libEGL.so.1", 0);
-        setenv("LIBGL_ES", "2", 0);
-        setenv("LIBGL_GL", "21", 0);
-        setenv("LIBGL_NPOT", "2", 0);
-        setenv("LIBGL_FBO", "1", 0);
-        setenv("LIBGL_BLITSWAP", "0", 0);
-        setenv("LIBGL_LOGSHADERERROR", "1", 0);
-        initialize_gl4es();
 
         bld_egl_dpy = f_getDisplay(NULL);
         int maj = 0, min = 0;
         if (!bld_egl_dpy || !f_init(bld_egl_dpy, &maj, &min)) {
-            fprintf(stderr, "[bld-egl] eglInitialize failed (err=0x%x)\n", f_err ? f_err() : 0);
+            fprintf(stderr, "[bld-gl] eglInitialize failed (err=0x%x)\n", f_err ? f_err() : 0);
             fflush(stderr);
             bld_egl_in_progress = 0;
             return;
         }
-        f_bindAPI(0x30A0u); /* EGL_OPENGL_ES_API */
 
-        const int cfg_attrs[] = {
+        if (!f_bindAPI(0x30A2u)) { /* EGL_OPENGL_API */
+            fprintf(stderr, "[bld-gl] eglBindAPI(EGL_OPENGL_API) failed (err=0x%x)\n", f_err ? f_err() : 0);
+            fflush(stderr);
+            bld_egl_in_progress = 0;
+            return;
+        }
+
+        const int cfg_attrs_ds[] = {
             0x3033, 0x0001, /* EGL_SURFACE_TYPE, EGL_PBUFFER_BIT */
-            0x3040, 0x0004, /* EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT */
+            0x3040, 0x0008, /* EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT */
             0x3024, 8,      /* EGL_RED_SIZE */
             0x3023, 8,      /* EGL_GREEN_SIZE */
             0x3022, 8,      /* EGL_BLUE_SIZE */
             0x3021, 8,      /* EGL_ALPHA_SIZE */
             0x3025, 24,     /* EGL_DEPTH_SIZE */
-            0x3038          /* EGL_NONE */
+            0x3026, 8,      /* EGL_STENCIL_SIZE */
+            0x3038
+        };
+        const int cfg_attrs_d[] = {
+            0x3033, 0x0001,
+            0x3040, 0x0008,
+            0x3024, 8,
+            0x3023, 8,
+            0x3022, 8,
+            0x3021, 8,
+            0x3025, 24,
+            0x3038
         };
         int num_cfg = 0;
-        if (!f_choose(bld_egl_dpy, cfg_attrs, &bld_egl_cfg, 1, &num_cfg) || num_cfg < 1) {
-            fprintf(stderr, "[bld-egl] eglChooseConfig failed (err=0x%x)\n", f_err ? f_err() : 0);
-            fflush(stderr);
-            bld_egl_in_progress = 0;
-            return;
+        if (!f_choose(bld_egl_dpy, cfg_attrs_ds, &bld_egl_cfg, 1, &num_cfg) || num_cfg < 1) {
+            if (!f_choose(bld_egl_dpy, cfg_attrs_d, &bld_egl_cfg, 1, &num_cfg) || num_cfg < 1) {
+                fprintf(stderr, "[bld-gl] eglChooseConfig(EGL_OPENGL_BIT) failed (err=0x%x)\n", f_err ? f_err() : 0);
+                fflush(stderr);
+                bld_egl_in_progress = 0;
+                return;
+            }
         }
 
         const int pbuf_attrs[] = {
-            0x3057, bld_w, /* EGL_WIDTH */
-            0x3056, bld_h, /* EGL_HEIGHT */
-            0x3038         /* EGL_NONE */
-        };
-        bld_egl_surf = bld_eglCreatePbufferSurface(bld_egl_dpy, bld_egl_cfg, pbuf_attrs);
-        const int ctx_attrs[] = {
-            0x3098, 2, /* EGL_CONTEXT_CLIENT_VERSION, 2 */
+            0x3057, bld_w,
+            0x3056, bld_h,
             0x3038
         };
-        bld_egl_ctx = f_ctx(bld_egl_dpy, bld_egl_cfg, NULL, ctx_attrs);
+        bld_egl_surf = bld_eglCreatePbufferSurface(bld_egl_dpy, bld_egl_cfg, pbuf_attrs);
+        bld_egl_ctx = f_ctx(bld_egl_dpy, bld_egl_cfg, NULL, NULL);
         if (!bld_egl_surf || !bld_egl_ctx) {
-            fprintf(stderr, "[bld-egl] surface/context creation failed (err=0x%x)\n", f_err ? f_err() : 0);
+            fprintf(stderr, "[bld-gl] surface/context creation failed (err=0x%x)\n", f_err ? f_err() : 0);
             fflush(stderr);
             bld_egl_in_progress = 0;
             return;
         }
 
         if (!bld_eglMakeCurrent(bld_egl_dpy, bld_egl_surf, bld_egl_surf, bld_egl_ctx)) {
-            fprintf(stderr, "[bld-egl] eglMakeCurrent failed (err=0x%x)\n", f_err ? f_err() : 0);
+            fprintf(stderr, "[bld-gl] eglMakeCurrent failed (err=0x%x)\n", f_err ? f_err() : 0);
             fflush(stderr);
             bld_egl_in_progress = 0;
             return;
         }
 
-        const char* ver = f_getStr ? (const char*)f_getStr(0x1F02u) : "?";
-        const char* ren = f_getStr ? (const char*)f_getStr(0x1F01u) : "?";
-        fprintf(stderr, "[bld-egl] READY: EGL %d.%d | %dx%d | GLES=%s | RENDERER=%s\n",
-                maj, min, bld_w, bld_h, ver ? ver : "?", ren ? ren : "?");
+        real_glHint = (pfn_glHint)bld_eglGetProcAddress("glHint");
+        real_glGetString = (pfn_glGetString)bld_eglGetProcAddress("glGetString");
+        real_glGetStringi = (pfn_glGetStringi)bld_eglGetProcAddress("glGetStringi");
+        real_glClear = (pfn_glClear)bld_eglGetProcAddress("glClear");
+        real_glDrawArrays = (pfn_glDrawArrays)bld_eglGetProcAddress("glDrawArrays");
+        real_glDrawElements = (pfn_glDrawElements)bld_eglGetProcAddress("glDrawElements");
+        real_glDrawRangeElements = (pfn_glDrawRangeElements)bld_eglGetProcAddress("glDrawRangeElements");
+        real_glCompileShader = (pfn_glCompileShader)bld_eglGetProcAddress("glCompileShader");
+        real_glLinkProgram = (pfn_glLinkProgram)bld_eglGetProcAddress("glLinkProgram");
+        real_glTexImage2D = (pfn_glTexImage2D)bld_eglGetProcAddress("glTexImage2D");
+        bld_glReadPixels = (pfn_glReadPixels)bld_eglGetProcAddress("glReadPixels");
+        bld_glFinish = (pfn_glFinish)bld_eglGetProcAddress("glFinish");
+        bld_glFlush = (pfn_glFlush)bld_eglGetProcAddress("glFlush");
+        bld_glBindFramebuffer = (pfn_glBindFramebuffer)bld_eglGetProcAddress("glBindFramebuffer");
+        bld_glGetIntegerv = (pfn_glGetIntegerv)bld_eglGetProcAddress("glGetIntegerv");
+        bld_glGetError = (pfn_glGetError)bld_eglGetProcAddress("glGetError");
+
+        const char* ver = real_glGetString ? (const char*)real_glGetString(0x1F02u) : "?";
+        const char* ren = real_glGetString ? (const char*)real_glGetString(0x1F01u) : "?";
+        const char* glsl = real_glGetString ? (const char*)real_glGetString(0x8B8Cu) : "?";
+        fprintf(stderr, "[bld-gl] NATIVE MESA OPENGL READY: EGL %d.%d | %dx%d | GL=%s | GLSL=%s | RENDERER=%s\n",
+                maj, min, bld_w, bld_h, ver ? ver : "?", glsl ? glsl : "?", ren ? ren : "?");
         fflush(stderr);
+
         bld_egl_ready = 1;
         bld_egl_in_progress = 0;
         if (!bld_stat_started) {
@@ -385,7 +574,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
             bld_egl_surf = new_surf;
             bld_w = req_w;
             bld_h = req_h;
-            fprintf(stderr, "[bld-egl] Resized Pbuffer to %dx%d\n", bld_w, bld_h);
+            fprintf(stderr, "[bld-gl] Resized Pbuffer to %dx%d\n", bld_w, bld_h);
             fflush(stderr);
             return;
         }
@@ -393,7 +582,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
 
     if (bld_eglMakeCurrent && bld_egl_dpy && bld_egl_surf && bld_egl_ctx) {
         if (!bld_eglMakeCurrent(bld_egl_dpy, bld_egl_surf, bld_egl_surf, bld_egl_ctx)) {
-            fprintf(stderr, "[bld-egl] re-bind eglMakeCurrent FAILED!\n");
+            fprintf(stderr, "[bld-gl] re-bind eglMakeCurrent FAILED!\n");
             fflush(stderr);
         }
     }
@@ -405,41 +594,23 @@ static void bld_egl_release_ctx(void) {
     }
 }
 
-void bld_egl_ensure_init(void) {
+static void bld_egl_ensure_init(void) {
     if (!bld_egl_ready && !bld_egl_in_progress) {
         bld_egl_init_and_bind((1280u << 16) | 720u);
     }
 }
 
-static volatile int bld_last_nonzero_fbo = 0;
-static volatile int bld_trace_count = 0;
-
-void bld_trace_event(const char* tag) {
-    if (!bld_egl_ready || !bld_glGetIntegerv) return;
-    int fbo = 0;
-    if (tag[0] == 'D') { /* DrawArrays / DrawElements / DrawRangeElements */
-        bld_glGetIntegerv(0x8CA6u, &fbo);
-        if (fbo != 0) bld_last_nonzero_fbo = fbo;
-    }
-    if (bld_frames_sent != 4 && bld_frames_sent != 5) return;
-    if (bld_trace_count >= 45) return;
-    int prog = 0, vp[4] = {0, 0, 0, 0}, sc = 0, blend = 0;
-    if (tag[0] != 'D') bld_glGetIntegerv(0x8CA6u, &fbo);
-    bld_glGetIntegerv(0x8B8Du, &prog);  /* GL_CURRENT_PROGRAM */
-    bld_glGetIntegerv(0x0BA2u, vp);     /* GL_VIEWPORT */
-    bld_glGetIntegerv(0x0C11u, &sc);    /* GL_SCISSOR_TEST */
-    bld_glGetIntegerv(0x0BE2u, &blend); /* GL_BLEND */
-    unsigned int err = bld_glGetError ? bld_glGetError() : 0;
-    int idx = ++bld_trace_count;
-    fprintf(stderr, "[bld-xray #%d F%d] %s | fbo=%d prog=%d vp=(%d,%d,%d,%d) sc=%d blend=%d err=0x%x\n",
-            idx, bld_frames_sent + 1, tag, fbo, prog, vp[0], vp[1], vp[2], vp[3], sc, blend, err);
-    fflush(stderr);
+void* bld_resolve_gl_sym(const char* name, void** slot) {
+    bld_egl_ensure_init();
+    if (!bld_eglGetProcAddress) return NULL;
+    void* fn = bld_eglGetProcAddress(name);
+    if (fn && slot) *slot = fn;
+    return fn;
 }
 
 static void bld_egl_swap_and_send(void) {
     if (!bld_egl_ready || !bld_glReadPixels) return;
 
-    gl4es_glFinish();
     if (bld_glFinish) bld_glFinish();
     else if (bld_glFlush) bld_glFlush();
 
@@ -474,7 +645,6 @@ static void bld_egl_swap_and_send(void) {
             if (p[0] > 4 || p[1] > 4 || p[2] > 4) non_black++;
         }
 
-        /* Fallback: if GL4ES BlitFBO left default FBO#0 black while game rendered into FBO#N, read FBO#N directly! */
         if (non_black == 0 && bld_last_nonzero_fbo != 0 && bld_glBindFramebuffer) {
             bld_glBindFramebuffer(0x8D40u, (unsigned int)bld_last_nonzero_fbo);
             bld_glReadPixels(0, 0, bld_w, bld_h, 0x1908u, 0x1401u, bld_frame_buf);
@@ -532,162 +702,158 @@ static void bld_egl_swap_and_send(void) {
     }
     bld_frames_sent++;
     if (bld_frames_sent == 1 || bld_frames_sent == 2 || bld_frames_sent == 5 || (bld_frames_sent % 10 == 0)) {
-        fprintf(stderr, "[bld-egl] Frame #%d (%dx%d) srcFBO=%d nonBlk=%zu px0=(%u,%u,%u,%u) max=(%u,%u,%u,%u) err=0x%x\n",
+        fprintf(stderr, "[bld-gl] Frame #%d (%dx%d) srcFBO=%d nonBlk=%zu px0=(%u,%u,%u,%u) max=(%u,%u,%u,%u) err=0x%x\n",
                 bld_frames_sent, bld_w, bld_h, src_fbo, non_black,
                 bld_frame_buf[0], bld_frame_buf[1], bld_frame_buf[2], bld_frame_buf[3],
                 mr, mg, mb, ma, gl_err);
         fflush(stderr);
     }
 }
+
+/* Custom intercepted GL entrypoints */
+void glHint(unsigned int target, unsigned int mode) {
+    if (target == BLD_HINT_INIT_CONTEXT) { bld_egl_init_and_bind(mode); return; }
+    if (target == BLD_HINT_SWAP_BUFFERS) { bld_egl_swap_and_send(); return; }
+    if (target == BLD_HINT_RELEASE_CONTEXT) { bld_egl_release_ctx(); return; }
+    bld_egl_ensure_init();
+    if (real_glHint) real_glHint(target, mode);
+}
+
+const unsigned char* glGetString(unsigned int name) {
+    bld_egl_ensure_init();
+    if (!real_glGetString) return NULL;
+    return bld_to_32bit_str(real_glGetString(name));
+}
+
+const unsigned char* glGetStringi(unsigned int name, unsigned int index) {
+    bld_egl_ensure_init();
+    if (!real_glGetStringi) return NULL;
+    return bld_to_32bit_str(real_glGetStringi(name, index));
+}
+
+void glClear(unsigned int mask) {
+    bld_cnt_clear++;
+    if (real_glClear) real_glClear(mask);
+}
+
+static void bld_track_draw_fbo(void) {
+    if (bld_glGetIntegerv) {
+        int fbo = 0;
+        bld_glGetIntegerv(0x8CA6u, &fbo);
+        if (fbo != 0) bld_last_nonzero_fbo = fbo;
+    }
+}
+
+void glDrawArrays(unsigned int mode, int first, int count) {
+    bld_cnt_draw++;
+    bld_track_draw_fbo();
+    if (real_glDrawArrays) real_glDrawArrays(mode, first, count);
+}
+
+void glDrawElements(unsigned int mode, int count, unsigned int type, const void* indices) {
+    bld_cnt_draw++;
+    bld_track_draw_fbo();
+    if (real_glDrawElements) real_glDrawElements(mode, count, type, indices);
+}
+
+void glDrawRangeElements(unsigned int mode, unsigned int start, unsigned int end, int count, unsigned int type, const void* indices) {
+    bld_cnt_draw++;
+    bld_track_draw_fbo();
+    if (real_glDrawRangeElements) real_glDrawRangeElements(mode, start, end, count, type, indices);
+}
+
+void glCompileShader(unsigned int shader) {
+    bld_cnt_shader++;
+    if (real_glCompileShader) real_glCompileShader(shader);
+}
+
+void glLinkProgram(unsigned int program) {
+    bld_cnt_link++;
+    if (real_glLinkProgram) real_glLinkProgram(program);
+}
+
+void glTexImage2D(unsigned int target, int level, int internalformat, int width, int height, int border, unsigned int format, unsigned int type, const void* data) {
+    bld_cnt_tex++;
+    if (real_glTexImage2D) real_glTexImage2D(target, level, internalformat, width, height, border, format, type, data);
+}
+
+/* GLX compatibility stubs for SDL2 & Box32 */
+void* glXGetProcAddressARB(const unsigned char* procName) {
+    if (!procName) return NULL;
+    const char* name = (const char*)procName;
+    if (strcmp(name, "glHint") == 0) return (void*)glHint;
+    if (strcmp(name, "glGetString") == 0) return (void*)glGetString;
+    if (strcmp(name, "glGetStringi") == 0) return (void*)glGetStringi;
+    if (strcmp(name, "glClear") == 0) return (void*)glClear;
+    if (strcmp(name, "glDrawArrays") == 0) return (void*)glDrawArrays;
+    if (strcmp(name, "glDrawElements") == 0) return (void*)glDrawElements;
+    if (strcmp(name, "glDrawRangeElements") == 0) return (void*)glDrawRangeElements;
+    if (strcmp(name, "glCompileShader") == 0) return (void*)glCompileShader;
+    if (strcmp(name, "glLinkProgram") == 0) return (void*)glLinkProgram;
+    if (strcmp(name, "glTexImage2D") == 0) return (void*)glTexImage2D;
+    bld_egl_ensure_init();
+    if (bld_eglGetProcAddress) {
+        void* p = bld_eglGetProcAddress(name);
+        if (p) return p;
+    }
+    return dlsym(RTLD_DEFAULT, name);
+}
+
+void* glXGetProcAddress(const unsigned char* procName) {
+    return glXGetProcAddressARB(procName);
+}
+
+const char* glXGetClientString(void* dpy, int name) {
+    (void)dpy; (void)name;
+    return (const char*)bld_to_32bit_str((const unsigned char*)"Mesa");
+}
+
+const char* glXQueryServerString(void* dpy, int screen, int name) {
+    (void)dpy; (void)screen; (void)name;
+    return (const char*)bld_to_32bit_str((const unsigned char*)"Mesa");
+}
+
+const char* glXQueryExtensionsString(void* dpy, int screen) {
+    (void)dpy; (void)screen;
+    return (const char*)bld_to_32bit_str((const unsigned char*)"GLX_ARB_get_proc_address GLX_EXT_swap_control");
+}
+
+int glXQueryVersion(void* dpy, int* maj, int* min) {
+    (void)dpy;
+    if (maj) *maj = 1;
+    if (min) *min = 4;
+    return 1;
+}
+
+int glXQueryExtension(void* dpy, int* errb, int* evb) {
+    (void)dpy;
+    if (errb) *errb = 0;
+    if (evb) *evb = 0;
+    return 1;
+}
+
+void* glXGetCurrentContext(void) { return bld_egl_ctx; }
+void* glXGetCurrentDrawable(void) { return bld_egl_surf; }
+void* glXGetCurrentDisplay(void) { return bld_egl_dpy; }
+int glXMakeCurrent(void* dpy, unsigned long drawable, void* ctx) { (void)dpy; (void)drawable; (void)ctx; return 1; }
+void glXSwapBuffers(void* dpy, unsigned long drawable) { (void)dpy; (void)drawable; bld_egl_swap_and_send(); }
+void glXSwapIntervalEXT(void* dpy, unsigned long drawable, int interval) { (void)dpy; (void)drawable; (void)interval; }
+int glXSwapIntervalMESA(unsigned int interval) { (void)interval; return 0; }
+int glXSwapIntervalSGI(int interval) { (void)interval; return 0; }
 '''
 
-    m = re.search(r'(void\s+APIENTRY_GL4ES\s+gl4es_glHint\s*\([^)]*\)\s*\{)', src)
-    assert m, "gl4es_glHint signature not found in hint.c!"
-    intercept = (
-        "\n    if (pname == BLD_HINT_INIT_CONTEXT) { bld_egl_init_and_bind(mode); return; }\n"
-        "    if (pname == BLD_HINT_SWAP_BUFFERS) { bld_egl_swap_and_send(); return; }\n"
-        "    if (pname == BLD_HINT_RELEASE_CONTEXT) { bld_egl_release_ctx(); return; }\n"
-    )
-    src = src[:m.start()] + bridge + "\n" + m.group(1) + intercept + src[m.end():]
-    with open(hint_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(src)
-    print("Patched gl4es/src/gl/hint.c cleanly!")
+with open(os.path.join(out_dir, "mesa_gl_bridge.c"), "w", encoding="utf-8", newline="\n") as f:
+    f.write(c_src)
 
-# Helper to wrap any string-returning GL or GLX function with bld_to_32bit_str()
-def wrap_str_func(cs, ret_type_re, func_name, call_ensure_init=False):
-    pat = re.compile(
-        r'((' + ret_type_re + r')\s*(?:APIENTRY_GL4ES\s+)?)' + re.escape(func_name) + r'(\s*\([^)]*\)\s*\{)'
-    )
-    m = pat.search(cs)
-    if not m or (func_name + "_impl") in cs:
-        return cs, False
-    full_ret = m.group(1)
-    base_ret = m.group(2).strip()
-    sig = m.group(3)
-    params_str = sig[sig.find("(")+1:sig.rfind(")")]
-    arg_names = []
-    for p in params_str.split(","):
-        p = p.strip()
-        if not p or p == "void":
-            continue
-        arg_names.append(p.split()[-1].lstrip("*"))
-    args_call = ", ".join(arg_names)
-    init_line = "    bld_egl_ensure_init();\n" if call_ensure_init else ""
-    decl = (
-        "extern void bld_egl_ensure_init(void);\n"
-        "extern const unsigned char* bld_to_32bit_str(const unsigned char* s);\n"
-        f"static {base_ret} {func_name}_impl({params_str});\n"
-        f"{full_ret}{func_name}({params_str}) {{\n"
-        f"{init_line}"
-        f"    return ({base_ret})bld_to_32bit_str((const unsigned char*){func_name}_impl({args_call}));\n"
-        "}\n"
-        f"static {base_ret} {func_name}_impl{sig}"
-    )
-    cs = cs[:m.start()] + decl + cs[m.end():]
-    return cs, True
-
-patched_getstr = False
-for cpath in sorted(glob.glob(os.path.join(gl_dir, "*.c"))):
-    with open(cpath, "r", encoding="utf-8", errors="ignore") as f:
-        cs = f.read()
-    changed = False
-    for fn in ("gl4es_glGetString", "gl4es_glGetStringi"):
-        cs, ok = wrap_str_func(cs, r'const\s+GLubyte\s*\*', fn, call_ensure_init=True)
-        if ok:
-            print(f"Wrapped {fn} in {os.path.basename(cpath)}!")
-            changed = True
-            if fn == "gl4es_glGetString":
-                patched_getstr = True
-    if changed:
-        with open(cpath, "w", encoding="utf-8", newline="\n") as f:
-            f.write(cs)
-
-assert patched_getstr, "gl4es_glGetString not found in gl4es/src/gl/*.c!"
-
-glx_targets = (
-    "gl4es_glXGetClientString", "glXGetClientString",
-    "gl4es_glXQueryServerString", "glXQueryServerString",
-    "gl4es_glXQueryExtensionsString", "glXQueryExtensionsString",
-)
-glx_wrapped = 0
-for cpath in sorted(glob.glob(os.path.join(glx_dir, "*.c"))):
-    with open(cpath, "r", encoding="utf-8", errors="ignore") as f:
-        cs = f.read()
-    changed = False
-    for fn in glx_targets:
-        cs, ok = wrap_str_func(cs, r'const\s+char\s*\*', fn, call_ensure_init=False)
-        if ok:
-            print(f"Wrapped {fn} in glx/{os.path.basename(cpath)}!")
-            changed = True
-            glx_wrapped += 1
-    if changed:
-        with open(cpath, "w", encoding="utf-8", newline="\n") as f:
-            f.write(cs)
-print(f"Total GLX string functions wrapped: {glx_wrapped}")
-
-stat_hooks = {
-    "gl4es_glClear": ("bld_cnt_clear", "Clear"),
-    "gl4es_glDrawElements": ("bld_cnt_draw", "DrawElements"),
-    "gl4es_glDrawArrays": ("bld_cnt_draw", "DrawArrays"),
-    "gl4es_glDrawRangeElements": ("bld_cnt_draw", "DrawRangeElements"),
-    "gl4es_glCompileShader": ("bld_cnt_shader", None),
-    "gl4es_glLinkProgram": ("bld_cnt_link", None),
-    "gl4es_glTexImage2D": ("bld_cnt_tex", None),
-    "gl4es_glBlitFramebuffer": (None, "BlitFBO"),
-}
-hooked = set()
-for cpath in sorted(glob.glob(os.path.join(gl_dir, "*.c"))):
-    with open(cpath, "r", encoding="utf-8", errors="ignore") as f:
-        cs = f.read()
-    changed = False
-    for fn, (var, trace_tag) in stat_hooks.items():
-        if fn in hooked:
-            continue
-        m = re.search(r'(void\s+(?:APIENTRY_GL4ES\s+)?' + re.escape(fn) + r'\s*\([^)]*\)\s*\{)', cs)
-        if m:
-            decls = ""
-            body = ""
-            if var and var not in cs[m.start():m.end()+80]:
-                decls += f"extern volatile unsigned long {var};\n"
-                body += f"\n    {var}++;"
-            if trace_tag and "bld_trace_event" not in cs[m.start():m.end()+120]:
-                decls += "extern void bld_trace_event(const char* tag);\n"
-                body += f'\n    bld_trace_event("{trace_tag}");'
-            if body:
-                cs = cs[:m.start()] + decls + m.group(1) + body + "\n" + cs[m.end():]
-                hooked.add(fn)
-                changed = True
-                print(f"Hooked {fn} -> var={var} trace={trace_tag} in {os.path.basename(cpath)}")
-    if changed:
-        with open(cpath, "w", encoding="utf-8", newline="\n") as f:
-            f.write(cs)
-print(f"Total stat hooks installed: {len(hooked)}")
-
+print(f"Generated mesa_gl_bridge.c + mesa_gl_trampolines.S ({len(GL_SYMS)} GL trampolines)")
 PYEOF
 
-mkdir -p "$WORK_DIR/gl4es-build"
-cd "$WORK_DIR/gl4es-build"
-
-cmake "$WORK_DIR/gl4es" \
-  -DCMAKE_SYSTEM_NAME=Linux \
-  -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-  -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
-  -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
-  -DNOX11=ON \
-  -DNOEGL=OFF \
-  -DNO_INIT_CONSTRUCTOR=ON \
-  -DGLX_STUBS=ON \
-  -DCMAKE_C_FLAGS="-Wno-int-conversion -Wno-return-mismatch -Wno-incompatible-pointer-types" \
-  -DCMAKE_BUILD_TYPE=Release
-
-make -j"$(nproc)"
-
-GL_SO="$(find "$WORK_DIR" -name 'libGL.so.1' | head -n 1)"
-if [ -z "$GL_SO" ]; then
-  echo "XETA: gl4es libGL.so tapilmadi!" >&2
-  exit 1
-fi
-cp -fL "$GL_SO" "$OUT_DIR/libGL.so.1"
+aarch64-linux-gnu-gcc -O2 -shared -fPIC \
+  -Wl,-soname,libGL.so.1 \
+  "$WORK_DIR/native-gl/mesa_gl_bridge.c" \
+  "$WORK_DIR/native-gl/mesa_gl_trampolines.S" \
+  -ldl -lpthread \
+  -o "$OUT_DIR/libGL.so.1"
 aarch64-linux-gnu-strip "$OUT_DIR/libGL.so.1" || true
 
 # 2) GLU -> libGLU.so.1 (ARM64 glibc)
