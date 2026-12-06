@@ -54,6 +54,8 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var gameDirPath: String? = null
     private var autoLogEnabled: Boolean = true
     private var fpsLimit: Int = 30
+    private var gameW: Int = 1024
+    private var gameH: Int = 768
     private var inputSockPath: String = ""
     private var logWriter: BufferedWriter? = null
     private val logLock = Any()
@@ -69,6 +71,8 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         gameDirPath = intent.getStringExtra(EXTRA_GAME_DIR)
         autoLogEnabled = intent.getBooleanExtra(EXTRA_AUTO_LOG, true)
         fpsLimit = intent.getIntExtra(EXTRA_FPS_LIMIT, 30)
+        gameW = intent.getIntExtra(EXTRA_GAME_W, 1024)
+        gameH = intent.getIntExtra(EXTRA_GAME_H, 768)
         val tmpDir = File(filesDir, "tmp").apply { mkdirs() }
         inputSockPath = File(tmpDir, "bld_input.sock").absolutePath
 
@@ -346,6 +350,8 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             "BLD_INPUT_SOCK" to inputSockPath,
             "BLD_READBACK_WIDTH" to "1024",
             "BLD_FPS_LIMIT" to fpsLimit.toString(),
+            "BLD_GAME_W" to gameW.toString(),
+            "BLD_GAME_H" to gameH.toString(),
             "BLD_GRAPHICS_MODE" to graphicsMode,
             "BLD_WIDTH" to surfaceView.width.coerceAtLeast(640).toString(),
             "BLD_HEIGHT" to surfaceView.height.coerceAtLeast(360).toString()
@@ -635,6 +641,8 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         const val EXTRA_GAME_DIR = "game_dir"
         const val EXTRA_AUTO_LOG = "auto_log"
         const val EXTRA_FPS_LIMIT = "fps_limit"
+        const val EXTRA_GAME_W = "game_w"
+        const val EXTRA_GAME_H = "game_h"
 
         private const val EVT_KEY_DOWN = 1
         private const val EVT_KEY_UP = 2

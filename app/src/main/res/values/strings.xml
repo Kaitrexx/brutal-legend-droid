@@ -20,4 +20,8 @@
     <string name="fps_30">30 FPS</string>
     <string name="fps_60">60 FPS</string>
     <string name="fps_unlimited">Limitsiz</string>
+    <string name="res_title">Çözünürlük</string>
+    <string name="res_1024">1024×768</string>
+    <string name="res_960">960×540 (16:9)</string>
+    <string name="res_854">854×480 (16:9)</string>
 </resources>

@@ -28,11 +28,17 @@ class Prefs(context: Context) {
         get() = sp.getInt(KEY_FPS_LIMIT, 30)
         set(value) = sp.edit().putInt(KEY_FPS_LIMIT, value).apply()
 
+    /** 0 = 1024x768, 1 = 960x540 (16:9), 2 = 854x480 (16:9) */
+    var resMode: Int
+        get() = sp.getInt(KEY_RES_MODE, 0)
+        set(value) = sp.edit().putInt(KEY_RES_MODE, value).apply()
+
     private companion object {
         const val KEY_MODE = "graphics_mode"
         const val KEY_TREE_URI = "game_tree_uri"
         const val KEY_POSIX_PATH = "game_posix_path"
         const val KEY_LOG_ON_LAUNCH = "log_on_game_launch"
         const val KEY_FPS_LIMIT = "fps_limit"
+        const val KEY_RES_MODE = "res_mode"
     }
 }

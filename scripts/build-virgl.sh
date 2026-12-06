@@ -424,6 +424,21 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
                 fflush(stderr);
             }
         }
+        static double _vp_sum_sync = 0.0, _vp_sum_dt = 0.0;
+        static int _vp_cnt = 0;
+        static struct timespec _vp_last = { 0, 0 };
+        if (_vp_last.tv_sec != 0) {
+            double _dt = ((double)(_ts1.tv_sec - _vp_last.tv_sec) * 1000.0) + ((double)(_ts1.tv_nsec - _vp_last.tv_nsec) / 1e6);
+            _vp_sum_sync += _fin_ms;
+            _vp_sum_dt += _dt;
+            if (++_vp_cnt >= 100) {
+                fprintf(stderr, "[virgl-prof] 100f avg: gpu_sync_wait=%.1fms / frame_dt=%.1fms (%.1f FPS)\\n",
+                        _vp_sum_sync / _vp_cnt, _vp_sum_dt / _vp_cnt, 1000.0 / (_vp_sum_dt / _vp_cnt));
+                fflush(stderr);
+                _vp_sum_sync = 0.0; _vp_sum_dt = 0.0; _vp_cnt = 0;
+            }
+        }
+        _vp_last = _ts1;
         bld_ahb_pending[prev] = 0;
         uint32_t prst[2] = { 0x50525354u, (uint32_t)prev };
         if (bld_send_all(bld_ahb_fd, prst, sizeof(prst)) != 0) {

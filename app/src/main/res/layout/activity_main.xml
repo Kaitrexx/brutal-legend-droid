@@ -109,6 +109,43 @@
                     android:textColor="@color/text" />
             </RadioGroup>
 
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="@string/res_title"
+                android:textColor="@color/text"
+                android:textStyle="bold" />
+
+            <RadioGroup
+                android:id="@+id/resModeGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <RadioButton
+                    android:id="@+id/res1024"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:text="@string/res_1024"
+                    android:textColor="@color/text" />
+
+                <RadioButton
+                    android:id="@+id/res960"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/res_960"
+                    android:textColor="@color/text" />
+
+                <RadioButton
+                    android:id="@+id/res854"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/res_854"
+                    android:textColor="@color/text" />
+            </RadioGroup>
+
             <CheckBox
                 android:id="@+id/logOnLaunchCheck"
                 android:layout_width="match_parent"

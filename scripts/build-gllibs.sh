@@ -22,7 +22,7 @@ CUSTOM_SYMS = {
     "glClear", "glDrawArrays", "glDrawElements", "glDrawRangeElements",
     "glCompileShader", "glLinkProgram", "glTexImage2D",
     "glTexParameteri", "glTexParameterf",
-    "glBindFramebuffer", "glBindFramebufferEXT", "glFinish", "glEnable",
+    "glBindFramebuffer", "glBindFramebufferEXT", "glFinish", "glEnable", "glGetError", "glMapBuffer", "glMapBufferARB", "glGetQueryObjectuiv", "glGetQueryObjectiv",
 }
 
 # Comprehensive OpenGL 1.1 - 3.3 + ARB/EXT symbol list for direct dlsym() / Box32 wrappedlibgl
@@ -320,6 +320,8 @@ typedef void (*pfn_glDeleteSync)(void*);
 typedef void (*pfn_glTexParameteri)(unsigned int, unsigned int, int);
 typedef void (*pfn_glTexParameterf)(unsigned int, unsigned int, float);
 typedef void (*pfn_glEnable)(unsigned int);
+typedef void (*pfn_glGetQueryObjectuiv)(unsigned int, unsigned int, unsigned int*);
+typedef void (*pfn_glGetQueryObjectiv)(unsigned int, unsigned int, int*);
 
 static int bld_egl_ready = 0;
 static int bld_egl_in_progress = 0;
@@ -367,6 +369,10 @@ static pfn_glDeleteSync bld_glDeleteSync = NULL;
 static pfn_glTexParameteri real_glTexParameteri = NULL;
 static pfn_glTexParameterf real_glTexParameterf = NULL;
 static pfn_glEnable real_glEnable = NULL;
+static pfn_glGetQueryObjectuiv real_glGetQueryObjectuiv = NULL;
+static pfn_glGetQueryObjectiv real_glGetQueryObjectiv = NULL;
+static unsigned long bld_cnt_err = 0, bld_cnt_map = 0, bld_cnt_qry = 0;
+static unsigned long bld_last_err = 0, bld_last_map = 0, bld_last_qry = 0;
 static unsigned int bld_cur_draw_fbo = 0;
 static unsigned int bld_cur_read_fbo = 0;
 static int bld_fps_limit = -1;
@@ -590,8 +596,11 @@ static void* bld_stat_thread(void* arg) {
             double dpf = (double)ddraws / (double)pf;
             unsigned long ipcf = bld_ipc_frames;
             double ipc_ms = ipcf > 0 ? ((double)bld_ipc_sum_ns / ((double)ipcf * 1e6)) : 0.0;
-            fprintf(stderr, "[bld-prof] fps=%.1f | total=%.1fms (game+gl=%.1fms, pbo_map=%.1fms, copy+flush=%.1fms) | ipc=%.1fms drops=%lu | draws/f=%.0f\n",
-                    fps, tot_ms, game_ms, map_ms, copy_ms, ipc_ms, bld_ipc_drops, dpf);
+            unsigned long d_err = (bld_cnt_err - bld_last_err) / pf; bld_last_err = bld_cnt_err;
+            unsigned long d_map = (bld_cnt_map - bld_last_map) / pf; bld_last_map = bld_cnt_map;
+            unsigned long d_qry = (bld_cnt_qry - bld_last_qry) / pf; bld_last_qry = bld_cnt_qry;
+            fprintf(stderr, "[bld-prof] fps=%.1f | total=%.1fms (game+gl=%.1fms, pbo_map=%.1fms, copy+flush=%.1fms) | ipc=%.1fms drops=%lu | draws/f=%.0f | sync(map=%lu qry=%lu err=%lu)\n",
+                    fps, tot_ms, game_ms, map_ms, copy_ms, ipc_ms, bld_ipc_drops, dpf, d_map, d_qry, d_err);
             bld_prof_sum_total_ns = 0;
             bld_prof_sum_game_ns = 0;
             bld_prof_sum_map_ns = 0;
@@ -760,6 +769,8 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         real_glTexParameteri = (pfn_glTexParameteri)bld_eglGetProcAddress("glTexParameteri");
         real_glTexParameterf = (pfn_glTexParameterf)bld_eglGetProcAddress("glTexParameterf");
         real_glEnable = (pfn_glEnable)bld_eglGetProcAddress("glEnable");
+        real_glGetQueryObjectuiv = (pfn_glGetQueryObjectuiv)bld_eglGetProcAddress("glGetQueryObjectuiv");
+        real_glGetQueryObjectiv = (pfn_glGetQueryObjectiv)bld_eglGetProcAddress("glGetQueryObjectiv");
 
         const char* ver = real_glGetString ? (const char*)real_glGetString(0x1F02u) : "?";
         const char* ren = real_glGetString ? (const char*)real_glGetString(0x1F01u) : "?";
@@ -1183,6 +1194,31 @@ void glEnable(unsigned int cap) {
     if (real_glEnable) real_glEnable(cap);
 }
 
+unsigned int glGetError(void) {
+    bld_cnt_err++;
+    /* Fast-path: MESA_NO_ERROR=1 is active; skip synchronous glthread error query! */
+    return 0u;
+}
+
+void* glMapBuffer(unsigned int target, unsigned int access) {
+    bld_cnt_map++;
+    return bld_glMapBuffer ? bld_glMapBuffer(target, access) : NULL;
+}
+
+void* glMapBufferARB(unsigned int target, unsigned int access) {
+    return glMapBuffer(target, access);
+}
+
+void glGetQueryObjectuiv(unsigned int id, unsigned int pname, unsigned int* params) {
+    bld_cnt_qry++;
+    if (real_glGetQueryObjectuiv) real_glGetQueryObjectuiv(id, pname, params);
+}
+
+void glGetQueryObjectiv(unsigned int id, unsigned int pname, int* params) {
+    bld_cnt_qry++;
+    if (real_glGetQueryObjectiv) real_glGetQueryObjectiv(id, pname, params);
+}
+
 /* GLX compatibility stubs for SDL2 & Box32 */
 void* glXGetProcAddressARB(const unsigned char* procName) {
     if (!procName) return NULL;
@@ -1203,6 +1239,11 @@ void* glXGetProcAddressARB(const unsigned char* procName) {
     if (strcmp(name, "glBindFramebufferEXT") == 0) return (void*)glBindFramebufferEXT;
     if (strcmp(name, "glFinish") == 0) return (void*)glFinish;
     if (strcmp(name, "glEnable") == 0) return (void*)glEnable;
+    if (strcmp(name, "glGetError") == 0) return (void*)glGetError;
+    if (strcmp(name, "glMapBuffer") == 0) return (void*)glMapBuffer;
+    if (strcmp(name, "glMapBufferARB") == 0) return (void*)glMapBufferARB;
+    if (strcmp(name, "glGetQueryObjectuiv") == 0) return (void*)glGetQueryObjectuiv;
+    if (strcmp(name, "glGetQueryObjectiv") == 0) return (void*)glGetQueryObjectiv;
     bld_egl_ensure_init();
     if (bld_eglGetProcAddress) {
         void* p = bld_eglGetProcAddress(name);

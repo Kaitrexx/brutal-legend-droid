@@ -69,6 +69,7 @@ class MainActivity : AppCompatActivity() {
         startNativeLogPipe()
         restoreGraphicsMode()
         restoreFpsLimit()
+        restoreResMode()
         detectGraphics()
 
         binding.graphicsModeGroup.setOnCheckedChangeListener { _, checkedId ->
@@ -80,6 +81,12 @@ class MainActivity : AppCompatActivity() {
             val lim = fpsFromRadioId(checkedId)
             prefs.fpsLimit = lim
             log("FPS limiti: ${if (lim > 0) "$lim FPS" else "Limitsiz"} (yadda saxlanıldı)")
+        }
+        binding.resModeGroup.setOnCheckedChangeListener { _, checkedId ->
+            val rm = resFromRadioId(checkedId)
+            prefs.resMode = rm
+            val (rw, rh) = resDimensions(rm)
+            log("Çözünürlük: ${rw}x${rh} (yadda saxlanıldı)")
         }
         binding.pickFolderButton.setOnClickListener { treePicker.launch(null) }
         binding.grantAccessButton.setOnClickListener { requestAllFilesAccess() }
@@ -95,6 +102,9 @@ class MainActivity : AppCompatActivity() {
                 putExtra(GameActivity.EXTRA_GAME_DIR, prefs.posixPath)
                 putExtra(GameActivity.EXTRA_AUTO_LOG, prefs.logOnGameLaunch)
                 putExtra(GameActivity.EXTRA_FPS_LIMIT, prefs.fpsLimit)
+                val (rw, rh) = resDimensions(prefs.resMode)
+                putExtra(GameActivity.EXTRA_GAME_W, rw)
+                putExtra(GameActivity.EXTRA_GAME_H, rh)
             }
             startActivity(intent)
         }
@@ -247,6 +257,29 @@ class MainActivity : AppCompatActivity() {
         binding.fpsLimitGroup.check(id)
         val lim = prefs.fpsLimit
         log("Yadda saxlanmış FPS limiti: ${if (lim > 0) "$lim FPS" else "Limitsiz"}")
+    }
+
+    private fun resFromRadioId(checkedId: Int): Int = when (checkedId) {
+        R.id.res960 -> 1
+        R.id.res854 -> 2
+        else -> 0
+    }
+
+    private fun resDimensions(mode: Int): Pair<Int, Int> = when (mode) {
+        1 -> 960 to 540
+        2 -> 854 to 480
+        else -> 1024 to 768
+    }
+
+    private fun restoreResMode() {
+        val id = when (prefs.resMode) {
+            1 -> R.id.res960
+            2 -> R.id.res854
+            else -> R.id.res1024
+        }
+        binding.resModeGroup.check(id)
+        val (rw, rh) = resDimensions(prefs.resMode)
+        log("Yadda saxlanmış çözünürlük: ${rw}x${rh}")
     }
 
     // ---------------------------------------------------------------- storage access

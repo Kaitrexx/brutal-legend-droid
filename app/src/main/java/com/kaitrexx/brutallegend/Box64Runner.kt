@@ -261,7 +261,9 @@ class Box64Runner(private val ctx: Context) {
         try {
             val cfgDir = File(homeDir, ".local/share/doublefine/brutallegend").apply { mkdirs() }
             val screenDat = File(cfgDir, "screen.dat")
-            screenDat.writeText("fullscreen = true\nwidth = 1024\nheight = 768\nrefreshrate = 60\nvsync = false\n")
+            val gw = extraEnvOverrides["BLD_GAME_W"]?.toIntOrNull() ?: 1024
+            val gh = extraEnvOverrides["BLD_GAME_H"]?.toIntOrNull() ?: 768
+            screenDat.writeText("fullscreen = true\nwidth = $gw\nheight = $gh\nrefreshrate = 60\nvsync = false\n")
         } catch (_: Throwable) {
         }
         val tmpDir = File(ctx.filesDir, "tmp").apply { mkdirs() }
