@@ -889,15 +889,7 @@ static void bld_egl_swap_and_send(void) {
             bld_glBindFramebuffer(0x8CA9u, (unsigned int)prev_draw);
             bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
             if (bld_glFlush) bld_glFlush();
-            /* 1-frame fence: keeps CPU & Mali GPU 100% overlapped with max 1 frame latency! */
-            if (bld_glFenceSync && bld_glClientWaitSync && bld_glDeleteSync) {
-                void* cur_sync = bld_glFenceSync(0x9117u /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0u);
-                if (bld_prev_sync) {
-                    bld_glClientWaitSync(bld_prev_sync, 0x00000001u /* GL_SYNC_FLUSH_COMMANDS_BIT */, 80000000ULL);
-                    bld_glDeleteSync(bld_prev_sync);
-                }
-                bld_prev_sync = cur_sync;
-            }
+            /* No glFenceSync: VirGL vtest cannot export native fence FDs (err=-9 -> 5s deadlock!) */
         } else {
             if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, 0u);
             uint32_t dummy_px = 0;
