@@ -246,10 +246,10 @@ typedef void (*bld_pfn_glEGLImageTargetTexture2DOES)(GLenum target, void *image)
 
 static int bld_ahb_fd = -1;
 static int bld_ahb_w = 0, bld_ahb_h = 0, bld_ahb_cur = 0, bld_ahb_ready = 0;
-static AHardwareBuffer *bld_ahb_bufs[2] = { NULL, NULL };
-static EGLImageKHR bld_ahb_imgs[2] = { EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR };
-static GLuint bld_ahb_texs[2] = { 0, 0 };
-static GLuint bld_ahb_fbos[2] = { 0, 0 };
+static AHardwareBuffer *bld_ahb_bufs[3] = { NULL, NULL, NULL };
+static EGLImageKHR bld_ahb_imgs[3] = { EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR, EGL_NO_IMAGE_KHR };
+static GLuint bld_ahb_texs[3] = { 0, 0, 0 };
+static GLuint bld_ahb_fbos[3] = { 0, 0, 0 };
 static GLuint bld_ahb_src_fbo = 0;
 
 static bld_pfn_eglGetNativeClientBufferANDROID bld_eglGetNativeClientBufferANDROID = NULL;
@@ -269,7 +269,7 @@ static int bld_send_all(int fd, const void *buf, size_t len) {
 }
 
 static void bld_ahb_cleanup(EGLDisplay dpy) {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         if (bld_ahb_fbos[i]) { glDeleteFramebuffers(1, &bld_ahb_fbos[i]); bld_ahb_fbos[i] = 0; }
         if (bld_ahb_texs[i]) { glDeleteTextures(1, &bld_ahb_texs[i]); bld_ahb_texs[i] = 0; }
         if (bld_ahb_imgs[i] != EGL_NO_IMAGE_KHR && bld_eglDestroyImageKHR && dpy != EGL_NO_DISPLAY) {
@@ -333,7 +333,7 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
 
         const EGLint attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
         int ok = 1;
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 3; i++) {
             if (AHardwareBuffer_allocate(&desc, &bld_ahb_bufs[i]) != 0 || !bld_ahb_bufs[i]) { ok = 0; break; }
             EGLClientBuffer cb = bld_eglGetNativeClientBufferANDROID(bld_ahb_bufs[i]);
             if (!cb) { ok = 0; break; }
@@ -368,7 +368,7 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
         }
         if (!bld_ahb_src_fbo) glGenFramebuffers(1, &bld_ahb_src_fbo);
         bld_ahb_w = w; bld_ahb_h = h; bld_ahb_cur = 0; bld_ahb_ready = 1;
-        fprintf(stderr, "[virgl-ahb] Zero-Copy AHardwareBuffer active: %dx%d (2x GPU buffers)\\n", w, h);
+        fprintf(stderr, "[virgl-ahb] Zero-Copy AHardwareBuffer active: %dx%d (3x GPU triple-buffered)\\n", w, h);
         fflush(stderr);
     }
 
@@ -384,14 +384,14 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw);
-    glFlush();
+    glFinish();
 
     uint32_t prst[2] = { 0x50525354u, (uint32_t)bld_ahb_cur };
     if (bld_send_all(bld_ahb_fd, prst, sizeof(prst)) != 0) {
         close(bld_ahb_fd); bld_ahb_fd = -1; bld_ahb_ready = 0;
         return 0;
     }
-    bld_ahb_cur ^= 1;
+    bld_ahb_cur = (bld_ahb_cur + 1) % 3;
     return 1;
 }
 /* === END BLD_AHB_ZERO_COPY === */

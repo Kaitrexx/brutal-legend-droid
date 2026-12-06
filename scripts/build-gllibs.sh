@@ -84,7 +84,7 @@ GL_SYMS = sorted(set([
     "glTexCoord4dv", "glTexCoord4f", "glTexCoord4fv", "glTexCoord4i", "glTexCoord4iv",
     "glTexCoord4s", "glTexCoord4sv", "glTexCoordPointer", "glTexEnvf", "glTexEnvfv",
     "glTexEnvi", "glTexEnviv", "glTexGend", "glTexGendv", "glTexGenf", "glTexGenfv",
-    "glTexGeni", "glTexGeniv", "glTexImage1D", "glTexParameterf", "glTexParameterfv",
+    "glTexGeni", "glTexGeniv", "glTexImage1D",  "glTexParameterfv",
      "glTexParameteriv", "glTexSubImage1D", "glTexSubImage2D",
     "glTranslated", "glTranslatef", "glVertex2d", "glVertex2dv", "glVertex2f",
     "glVertex2fv", "glVertex2i", "glVertex2iv", "glVertex2s", "glVertex2sv",
@@ -316,6 +316,7 @@ typedef void* (*pfn_glFenceSync)(unsigned int, unsigned int);
 typedef unsigned int (*pfn_glClientWaitSync)(void*, unsigned int, uint64_t);
 typedef void (*pfn_glDeleteSync)(void*);
 typedef void (*pfn_glTexParameteri)(unsigned int, unsigned int, int);
+typedef void (*pfn_glTexParameterf)(unsigned int, unsigned int, float);
 
 static int bld_egl_ready = 0;
 static int bld_egl_in_progress = 0;
@@ -361,6 +362,7 @@ static pfn_glFenceSync bld_glFenceSync = NULL;
 static pfn_glClientWaitSync bld_glClientWaitSync = NULL;
 static pfn_glDeleteSync bld_glDeleteSync = NULL;
 static pfn_glTexParameteri real_glTexParameteri = NULL;
+static pfn_glTexParameterf real_glTexParameterf = NULL;
 static unsigned int bld_zc_fbo = 0;
 static unsigned int bld_zc_rbo = 0;
 static void* bld_prev_sync = NULL;
@@ -748,6 +750,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         bld_glClientWaitSync = (pfn_glClientWaitSync)bld_eglGetProcAddress("glClientWaitSync");
         bld_glDeleteSync = (pfn_glDeleteSync)bld_eglGetProcAddress("glDeleteSync");
         real_glTexParameteri = (pfn_glTexParameteri)bld_eglGetProcAddress("glTexParameteri");
+        real_glTexParameterf = (pfn_glTexParameterf)bld_eglGetProcAddress("glTexParameterf");
 
         const char* ver = real_glGetString ? (const char*)real_glGetString(0x1F02u) : "?";
         const char* ren = real_glGetString ? (const char*)real_glGetString(0x1F01u) : "?";
@@ -1097,6 +1100,13 @@ void glTexImage2D(unsigned int target, int level, int internalformat, int width,
     if (real_glTexImage2D) real_glTexImage2D(target, level, internalformat, width, height, border, format, type, data);
 }
 
+void glTexParameterf(unsigned int target, unsigned int pname, float param) {
+    if (pname == 0x84FEu /* GL_TEXTURE_MAX_ANISOTROPY_EXT */ && param > 1.0f) {
+        param = 1.0f;
+    }
+    if (real_glTexParameterf) real_glTexParameterf(target, pname, param);
+}
+
 void glTexParameteri(unsigned int target, unsigned int pname, int param) {
     /* Mali-G52 fillrate boost: downgrade trilinear (GL_LINEAR_MIPMAP_LINEAR) -> GL_LINEAR_MIPMAP_NEAREST */
     if (pname == 0x2801u /* GL_TEXTURE_MIN_FILTER */ && param == 0x2703) {
@@ -1120,6 +1130,7 @@ void* glXGetProcAddressARB(const unsigned char* procName) {
     if (strcmp(name, "glLinkProgram") == 0) return (void*)glLinkProgram;
     if (strcmp(name, "glTexImage2D") == 0) return (void*)glTexImage2D;
     if (strcmp(name, "glTexParameteri") == 0) return (void*)glTexParameteri;
+    if (strcmp(name, "glTexParameterf") == 0) return (void*)glTexParameterf;
     bld_egl_ensure_init();
     if (bld_eglGetProcAddress) {
         void* p = bld_eglGetProcAddress(name);
