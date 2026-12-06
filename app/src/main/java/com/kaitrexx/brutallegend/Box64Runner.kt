@@ -67,6 +67,10 @@ class Box64Runner(private val ctx: Context) {
             if (!ahbSockPath.isNullOrEmpty()) {
                 pb.environment()["BLD_AHB_SOCK"] = ahbSockPath
             }
+            val rservBin = File(nativeDir, "libvirgl_render_server.so")
+            if (rservBin.exists()) {
+                pb.environment()["RENDER_SERVER_EXEC_PATH"] = rservBin.absolutePath
+            }
             val proc = pb.start()
             virglProcess.set(proc)
             Thread {

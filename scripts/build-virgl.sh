@@ -578,6 +578,7 @@ meson setup "$WORK_DIR/virgl-build" "$WORK_DIR/virglrenderer" \
   -Dbuildtype=release \
   -Dplatforms=egl \
   -Dvenus=true \
+  -Drender-server-worker=thread \
   -Dminigbm_allocation=false \
   -Dtests=false \
   -Dfuzzer=false
@@ -593,4 +594,13 @@ fi
 cp -f "$VTEST_BIN" "$OUT_DIR/libvirgl_test_server.so"
 "$TC/llvm-strip" "$OUT_DIR/libvirgl_test_server.so" || true
 chmod 755 "$OUT_DIR/libvirgl_test_server.so"
-ls -lh "$OUT_DIR/libvirgl_test_server.so"
+
+RSERV_BIN="$(find "$WORK_DIR/virgl-build" -name 'virgl_render_server' -type f | head -n 1 || true)"
+if [ -n "$RSERV_BIN" ]; then
+  cp -f "$RSERV_BIN" "$OUT_DIR/libvirgl_render_server.so"
+  "$TC/llvm-strip" "$OUT_DIR/libvirgl_render_server.so" || true
+  chmod 755 "$OUT_DIR/libvirgl_render_server.so"
+else
+  echo "WARNING: virgl_render_server tapilmadi!" >&2
+fi
+ls -lh "$OUT_DIR/"*.so
