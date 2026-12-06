@@ -373,6 +373,7 @@ static int bld_send_thread_started = 0;
 
 static void* bld_ipc_sender_thread(void* arg) {
     (void)arg;
+    int ipc_fd = -1;
     uint8_t* local_buf = NULL;
     size_t local_cap = 0;
     for (;;) {
@@ -399,7 +400,7 @@ static void* bld_ipc_sender_thread(void* arg) {
         if (!local_buf || bytes == 0) continue;
         const char* sock_path = getenv("BLD_GPU_SOCK");
         if (!sock_path || !sock_path[0]) continue;
-        if (bld_sock_fd < 0) {
+        if (ipc_fd < 0) {
             int fd = socket(AF_UNIX, SOCK_STREAM, 0);
             if (fd >= 0) {
                 struct sockaddr_un addr;
@@ -407,21 +408,21 @@ static void* bld_ipc_sender_thread(void* arg) {
                 addr.sun_family = AF_UNIX;
                 strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
                 if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
-                    bld_sock_fd = fd;
+                    ipc_fd = fd;
                 } else {
                     close(fd);
                 }
             }
         }
-        if (bld_sock_fd < 0) continue;
+        if (ipc_fd < 0) continue;
         uint32_t hdr[2] = { (uint32_t)w, (uint32_t)h };
-        if (send(bld_sock_fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(hdr)) {
-            close(bld_sock_fd); bld_sock_fd = -1; continue;
+        if (send(ipc_fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(hdr)) {
+            close(ipc_fd); ipc_fd = -1; continue;
         }
         size_t sent = 0;
         while (sent < bytes) {
-            ssize_t n = send(bld_sock_fd, local_buf + sent, bytes - sent, MSG_NOSIGNAL);
-            if (n <= 0) { close(bld_sock_fd); bld_sock_fd = -1; break; }
+            ssize_t n = send(ipc_fd, local_buf + sent, bytes - sent, MSG_NOSIGNAL);
+            if (n <= 0) { close(ipc_fd); ipc_fd = -1; break; }
             sent += (size_t)n;
         }
     }
@@ -892,8 +893,7 @@ static void bld_egl_swap_and_send(void) {
 
     bld_frames_sent++;
     if (bld_frames_sent == 1 || bld_frames_sent == 2 || bld_frames_sent == 20 || (bld_frames_sent % 100 == 0)) {
-        fprintf(stderr, "[bld-gl] Frame #%d sent (%dx%d -> %dx%d, pbo=%d)
-",
+        fprintf(stderr, "[bld-gl] Frame #%d sent (%dx%d -> %dx%d, pbo=%d)\n",
                 bld_frames_sent, bld_w, bld_h, out_w, out_h, bld_pbo_supported == 1 ? 1 : 0);
         fflush(stderr);
     }
