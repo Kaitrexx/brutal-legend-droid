@@ -190,6 +190,34 @@ if "BLD_NONFATAL_DISPATCH" not in dsrc:
         f.write(dsrc)
     print("Patched vrend_decode.c: non-fatal dispatch guard inserted!")
 
+# Patch vrend_renderer.c: never permanently poison ctx->in_error on Mali GLES 3.2 warnings
+# (otherwise a single GL_INVALID_ENUM=1280 makes every future DRAW_VBO return ENOTRECOVERABLE=131 forever!)
+rend_path = ""
+for r, _, fs in os.walk(root_dir):
+    if "vrend_renderer.c" in fs:
+        rend_path = os.path.join(r, "vrend_renderer.c")
+        break
+assert rend_path, "vrend_renderer.c not found in virglrenderer!"
+print("Found vrend_renderer.c at:", rend_path)
+with open(rend_path, "r", encoding="utf-8") as f:
+    rsrc = f.read()
+if "BLD_NO_PERMANENT_IN_ERROR" not in rsrc:
+    rsrc2, n_err = re.subn(
+        r"\bctx->in_error\s*=\s*true\s*;",
+        "ctx->in_error = false; /* BLD_NO_PERMANENT_IN_ERROR */",
+        rsrc,
+    )
+    assert n_err > 0, "ctx->in_error = true not found in vrend_renderer.c!"
+    rsrc2, n_rep = re.subn(
+        r"(void\s+vrend_report_context_error_internal\s*\([^{]*\)\s*\{)",
+        r"\1\n   static int _bld_err_cnt = 0;\n   if (++_bld_err_cnt > 25) return;",
+        rsrc2,
+        count=1,
+    )
+    with open(rend_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(rsrc2)
+    print(f"Patched vrend_renderer.c: neutralized {n_err} ctx->in_error poisons, rate-limited reporter ({n_rep})")
+
 # Also ensure vtest_submit_cmd NEVER kills the client socket on non-fatal submit_cmd errors
 vtest_path = ""
 for r, _, fs in os.walk(root_dir):
@@ -216,7 +244,14 @@ if vtest_path and os.path.exists(vtest_path):
             print("Patched vtest_renderer.c: non-fatal submit_cmd in vtest_submit_cmd!")
 PYEOF
 
+EXTRA_VIRGL_OPTS=()
+if grep -q "check-gl-errors" "$WORK_DIR/virglrenderer/meson_options.txt" "$WORK_DIR/virglrenderer/meson.options" 2>/dev/null; then
+  EXTRA_VIRGL_OPTS+=("-Dcheck-gl-errors=false")
+  echo "VirGL meson option enabled: -Dcheck-gl-errors=false"
+fi
+
 meson setup "$WORK_DIR/virgl-build" "$WORK_DIR/virglrenderer" \
+  "${EXTRA_VIRGL_OPTS[@]}" \
   --cross-file "$WORK_DIR/android-arm64-cross.txt" \
   --prefix="$SYSROOT" \
   --libdir=lib \
