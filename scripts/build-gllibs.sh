@@ -358,6 +358,7 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         setenv("LIBGL_FBO", "1", 0);
         setenv("LIBGL_LOGSHADERERROR", "1", 0);
         initialize_gl4es();
+        bld_eglMakeCurrent(bld_egl_dpy, bld_egl_surf, bld_egl_surf, bld_egl_ctx);
         bld_egl_ready = 1;
         bld_egl_in_progress = 0;
         if (!bld_stat_started) {
@@ -593,26 +594,6 @@ for cpath in sorted(glob.glob(os.path.join(gl_dir, "*.c"))):
             f.write(cs)
 print(f"Total stat hooks installed: {len(hooked)}")
 
-# Enable real hardware extension probing in hardext.c using our already-current Mesa GLES 3.1 context
-hardext_path = os.path.join(glx_dir, "hardext.c")
-with open(hardext_path, "r", encoding="utf-8") as f:
-    hx_lines = f.readlines()
-
-patched_hx = False
-for idx, line in enumerate(hx_lines):
-    if "Hardware test disabled" in line:
-        hx_lines[idx] = '        SHUT_LOGD("BLD: Probing real GLES3 extensions on active Mesa EGL context...\n");\n'
-        for j in range(idx + 1, min(idx + 8, len(hx_lines))):
-            if re.search(r'\breturn\s*;', hx_lines[j]):
-                hx_lines[j] = re.sub(r'\breturn\s*;', '/* BLD: do not return, probe active context! */', hx_lines[j], count=1)
-                patched_hx = True
-                break
-        break
-
-assert patched_hx, "Failed to find return; after Hardware test disabled in hardext.c!"
-with open(hardext_path, "w", encoding="utf-8", newline="\n") as f:
-    f.writelines(hx_lines)
-print("Patched glx/hardext.c cleanly to probe real GLES 3.1 extensions!")
 PYEOF
 
 mkdir -p "$WORK_DIR/gl4es-build"
@@ -624,7 +605,7 @@ cmake "$WORK_DIR/gl4es" \
   -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
   -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
   -DNOX11=ON \
-  -DNOEGL=ON \
+  -DNOEGL=OFF \
   -DNO_INIT_CONSTRUCTOR=ON \
   -DGLX_STUBS=ON \
   -DCMAKE_C_FLAGS="-Wno-int-conversion -Wno-return-mismatch -Wno-incompatible-pointer-types" \
