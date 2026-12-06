@@ -398,7 +398,7 @@ static int bld_ahb_present_texture(GLuint src_tex, int w, int h) {
     if (_fin_ms > 500.0) {
         static int _slow_cnt = 0;
         if (_slow_cnt++ < 15) {
-            fprintf(stderr, "[virgl-ahb] SLOW GPU FINISH: %.1fms (glErr=0x%x)\n", _fin_ms, (unsigned int)glGetError());
+            fprintf(stderr, "[virgl-ahb] SLOW GPU FINISH: %.1fms (glErr=0x%x)\\n", _fin_ms, (unsigned int)glGetError());
             fflush(stderr);
         }
     }
