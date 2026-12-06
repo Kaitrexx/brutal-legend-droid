@@ -279,10 +279,10 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         val actTop = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
         actTop.addView(makePadKey("E", SC_E, bgColor = 0x77334466))
-        actTop.addView(makePadKey("ENTER", SC_RETURN, bgColor = 0x88226633, wDp = 76))
+        actTop.addView(makePadKey("ENTER", SC_RETURN, bgColor = 0x88226633.toInt(), wDp = 76))
         val actBot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
-        actBot.addView(makePadKey("BALTA", 1, isMouseBtn = true, bgColor = 0x88772222, wDp = 68))
-        actBot.addView(makePadKey("GİTARA", 3, isMouseBtn = true, bgColor = 0x88664411, wDp = 72))
+        actBot.addView(makePadKey("BALTA", 1, isMouseBtn = true, bgColor = 0x88772222.toInt(), wDp = 68))
+        actBot.addView(makePadKey("GİTARA", 3, isMouseBtn = true, bgColor = 0x88664411.toInt(), wDp = 72))
         actBot.addView(makePadKey("SPACE", SC_SPACE, bgColor = 0x77224466, wDp = 72))
         rightCol.addView(actTop)
         rightCol.addView(actBot)
