@@ -69,8 +69,11 @@ struct GpuState {
     std::vector<uint8_t> pendingPixels;
     uint32_t pendingW = 0;
     uint32_t pendingH = 0;
+    uint32_t texW = 0;
+    uint32_t texH = 0;
     bool hasFrame = false;
     bool frameDirty = false;
+    int inputSockFd = -1;
 };
 
 GpuState g_gpu;
@@ -163,11 +166,12 @@ void ipcServerLoop(int listenFd) {
             const uint32_t h = hdr[1];
             if (w == 0 || h == 0 || w > 4096 || h > 4096) break;
             const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
-            std::vector<uint8_t> buf(bytes);
-            if (!readExact(client, buf.data(), bytes)) break;
+            static std::vector<uint8_t> recvBuf;
+            if (recvBuf.size() != bytes) recvBuf.resize(bytes);
+            if (!readExact(client, recvBuf.data(), bytes)) break;
             {
                 std::lock_guard<std::mutex> fl(g_gpu.frameMu);
-                g_gpu.pendingPixels.swap(buf);
+                g_gpu.pendingPixels.swap(recvBuf);
                 g_gpu.pendingW = w;
                 g_gpu.pendingH = h;
                 g_gpu.hasFrame = true;
@@ -232,6 +236,8 @@ void destroyEglLocked() {
         g_gpu.pendingPixels.clear();
         g_gpu.hasFrame = false;
         g_gpu.frameDirty = false;
+        g_gpu.texW = 0;
+        g_gpu.texH = 0;
     }
 }
 
@@ -355,10 +361,19 @@ Java_com_kaitrexx_brutallegend_NativeBridge_renderGpuFrame(JNIEnv* /*env*/, jobj
         if (g_gpu.hasFrame && g_gpu.tex && g_gpu.program) {
             if (g_gpu.frameDirty && !g_gpu.pendingPixels.empty()) {
                 glBindTexture(GL_TEXTURE_2D, g_gpu.tex);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                             static_cast<GLsizei>(g_gpu.pendingW),
-                             static_cast<GLsizei>(g_gpu.pendingH),
-                             0, GL_RGBA, GL_UNSIGNED_BYTE, g_gpu.pendingPixels.data());
+                if (g_gpu.texW == g_gpu.pendingW && g_gpu.texH == g_gpu.pendingH) {
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                                    static_cast<GLsizei>(g_gpu.pendingW),
+                                    static_cast<GLsizei>(g_gpu.pendingH),
+                                    GL_RGBA, GL_UNSIGNED_BYTE, g_gpu.pendingPixels.data());
+                } else {
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+                                 static_cast<GLsizei>(g_gpu.pendingW),
+                                 static_cast<GLsizei>(g_gpu.pendingH),
+                                 0, GL_RGBA, GL_UNSIGNED_BYTE, g_gpu.pendingPixels.data());
+                    g_gpu.texW = g_gpu.pendingW;
+                    g_gpu.texH = g_gpu.pendingH;
+                }
                 g_gpu.frameDirty = false;
             }
             drawTex = true;
@@ -394,4 +409,27 @@ Java_com_kaitrexx_brutallegend_NativeBridge_destroyGpuSurface(JNIEnv* /*env*/, j
     std::lock_guard<std::mutex> lock(g_gpu.mu);
     destroyEglLocked();
     GLOGI("GPU Surface bağlandı");
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_kaitrexx_brutallegend_NativeBridge_sendInputEvent(
+        JNIEnv* env, jobject /*thiz*/, jstring jsockPath, jint type, jint code, jint value) {
+    if (!jsockPath) return;
+    const char* path = env->GetStringUTFChars(jsockPath, nullptr);
+    if (!path || !path[0]) {
+        if (path) env->ReleaseStringUTFChars(jsockPath, path);
+        return;
+    }
+    if (g_gpu.inputSockFd < 0) {
+        g_gpu.inputSockFd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    }
+    if (g_gpu.inputSockFd >= 0) {
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+        int32_t pkt[3] = { static_cast<int32_t>(type), static_cast<int32_t>(code), static_cast<int32_t>(value) };
+        sendto(g_gpu.inputSockFd, pkt, sizeof(pkt), MSG_DONTWAIT,
+               reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    }
+    env->ReleaseStringUTFChars(jsockPath, path);
 }

@@ -22,9 +22,10 @@ object NativeBridge {
     external fun stopLogPipe()
     external fun runPipeSelfTest()
 
-    /** Mərhələ 3B/3C: Hardware EGL/GLES3 Surface + Unix IPC socket host + real oyun FPS sayğacı. */
+    /** Mərhələ 3B/3C/4A: Hardware EGL/GLES3 Surface + IPC + real oyun FPS + input körpüsü. */
     external fun initGpuSurface(surface: Surface, socketPath: String): String
     external fun renderGpuFrame(): Boolean
     external fun getGameFrameCount(): Long
+    external fun sendInputEvent(socketPath: String, type: Int, code: Int, value: Int)
     external fun destroyGpuSurface()
 }

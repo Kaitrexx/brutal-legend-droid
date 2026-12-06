@@ -12,14 +12,12 @@ if [ ! -d "$WORK_DIR/SDL/.git" ]; then
   git clone --depth 1 --branch release-2.30.10 https://github.com/libsdl-org/SDL.git "$WORK_DIR/SDL"
 fi
 
-# Patch SDL2 offscreen backend to route ALL OpenGL calls through Box32-wrapped libGL.so.1
-# (avoiding 32-bit dlopen("libEGL.so.1") / dlopen("libGLESv2.so.2") which Box32 does not wrap).
 python3 - "$WORK_DIR/SDL/src/video/offscreen" << 'PYEOF'
 import os, re, sys
 
 off_dir = sys.argv[1]
 
-# 1. Replace SDL_offscreenopengles.c with libGL.so.1 bridge + diagnostics
+# 1. SDL_offscreenopengles.c -> libGL.so.1 bridge
 gles_c = os.path.join(off_dir, "SDL_offscreenopengles.c")
 with open(gles_c, "w", encoding="utf-8", newline="\n") as f:
     f.write(r'''#include "../../SDL_internal.h"
@@ -33,8 +31,8 @@ with open(gles_c, "w", encoding="utf-8", newline="\n") as f:
 #include <stdint.h>
 #include <stdio.h>
 
-#define BLD_HINT_INIT_CONTEXT 0xB1D00001u
-#define BLD_HINT_SWAP_BUFFERS 0xB1D00002u
+#define BLD_HINT_INIT_CONTEXT    0xB1D00001u
+#define BLD_HINT_SWAP_BUFFERS    0xB1D00002u
 #define BLD_HINT_RELEASE_CONTEXT 0xB1D00003u
 
 typedef void (*bld_glHint_fn)(unsigned int, unsigned int);
@@ -76,32 +74,19 @@ void *OFFSCREEN_GLES_GetProcAddress(_THIS, const char *proc)
 {
     void *sym = NULL;
     (void)_this;
-    if (!proc) {
-        return NULL;
-    }
-    if (!bld_gl_handle) {
-        OFFSCREEN_GLES_LoadLibrary(_this, NULL);
-    }
-    if (bld_glXGetProc) {
-        sym = bld_glXGetProc((const unsigned char*)proc);
-    }
-    if (!sym && bld_gl_handle) {
-        sym = dlsym(bld_gl_handle, proc);
-    }
+    if (!proc) return NULL;
+    if (!bld_gl_handle) OFFSCREEN_GLES_LoadLibrary(_this, NULL);
+    if (bld_glXGetProc) sym = bld_glXGetProc((const unsigned char*)proc);
+    if (!sym && bld_gl_handle) sym = dlsym(bld_gl_handle, proc);
     return sym;
 }
 
-void OFFSCREEN_GLES_UnloadLibrary(_THIS)
-{
-    (void)_this;
-}
+void OFFSCREEN_GLES_UnloadLibrary(_THIS) { (void)_this; }
 
 SDL_GLContext OFFSCREEN_GLES_CreateContext(_THIS, SDL_Window *window)
 {
     unsigned int w = 1280u, h = 720u;
-    if (!bld_gl_handle && OFFSCREEN_GLES_LoadLibrary(_this, NULL) < 0) {
-        return NULL;
-    }
+    if (!bld_gl_handle && OFFSCREEN_GLES_LoadLibrary(_this, NULL) < 0) return NULL;
     if (window && window->w > 0 && window->h > 0) {
         w = (unsigned int)window->w;
         h = (unsigned int)window->h;
@@ -149,29 +134,14 @@ int OFFSCREEN_GLES_SwapWindow(_THIS, SDL_Window *window)
     return 0;
 }
 
-void OFFSCREEN_GLES_DeleteContext(_THIS, SDL_GLContext context)
-{
-    (void)_this;
-    (void)context;
-}
-
-int OFFSCREEN_GLES_SetSwapInterval(_THIS, int interval)
-{
-    (void)_this;
-    bld_swap_interval = interval;
-    return 0;
-}
-
-int OFFSCREEN_GLES_GetSwapInterval(_THIS)
-{
-    (void)_this;
-    return bld_swap_interval;
-}
+void OFFSCREEN_GLES_DeleteContext(_THIS, SDL_GLContext context) { (void)_this; (void)context; }
+int OFFSCREEN_GLES_SetSwapInterval(_THIS, int interval) { (void)_this; bld_swap_interval = interval; return 0; }
+int OFFSCREEN_GLES_GetSwapInterval(_THIS) { (void)_this; return bld_swap_interval; }
 
 #endif /* SDL_VIDEO_DRIVER_OFFSCREEN && SDL_VIDEO_OPENGL_EGL */
 ''')
 
-# 2. Update SDL_offscreenopengles.h so all 9 OFFSCREEN_GLES_* functions are declared
+# 2. SDL_offscreenopengles.h
 gles_h = os.path.join(off_dir, "SDL_offscreenopengles.h")
 with open(gles_h, "r", encoding="utf-8") as f:
     hsrc = f.read()
@@ -185,76 +155,145 @@ extern int OFFSCREEN_GLES_GetSwapInterval(_THIS);
 """
 hsrc = re.sub(r'^\s*#\s*define\s+OFFSCREEN_GLES_(GetProcAddress|UnloadLibrary|DeleteContext|SetSwapInterval|GetSwapInterval)\b.*$', '', hsrc, flags=re.M)
 if "extern void *OFFSCREEN_GLES_GetProcAddress" not in hsrc:
-    anchor = "OFFSCREEN_GLES_SwapWindow"
-    idx = hsrc.find(anchor)
-    assert idx != -1, "OFFSCREEN_GLES_SwapWindow not found in header!"
+    idx = hsrc.find("OFFSCREEN_GLES_SwapWindow")
+    assert idx != -1
     nl = hsrc.find("\n", idx)
     hsrc = hsrc[:nl+1] + decls + hsrc[nl+1:]
 with open(gles_h, "w", encoding="utf-8", newline="\n") as f:
     f.write(hsrc)
 
-# 3. Update SDL_offscreenvideo.c so device->GL_* never points directly to SDL_EGL_*
+# 3. SDL_offscreenvideo.c
 vid_c = os.path.join(off_dir, "SDL_offscreenvideo.c")
 with open(vid_c, "r", encoding="utf-8") as f:
     vsrc = f.read()
-
-vsrc = vsrc.replace("SDL_EGL_GetProcAddress", "OFFSCREEN_GLES_GetProcAddress")
-vsrc = vsrc.replace("SDL_EGL_UnloadLibrary", "OFFSCREEN_GLES_UnloadLibrary")
-vsrc = vsrc.replace("SDL_EGL_DeleteContext", "OFFSCREEN_GLES_DeleteContext")
-vsrc = vsrc.replace("SDL_EGL_SetSwapInterval", "OFFSCREEN_GLES_SetSwapInterval")
-vsrc = vsrc.replace("SDL_EGL_GetSwapInterval", "OFFSCREEN_GLES_GetSwapInterval")
+for old, new in [
+    ("SDL_EGL_GetProcAddress", "OFFSCREEN_GLES_GetProcAddress"),
+    ("SDL_EGL_UnloadLibrary", "OFFSCREEN_GLES_UnloadLibrary"),
+    ("SDL_EGL_DeleteContext", "OFFSCREEN_GLES_DeleteContext"),
+    ("SDL_EGL_SetSwapInterval", "OFFSCREEN_GLES_SetSwapInterval"),
+    ("SDL_EGL_GetSwapInterval", "OFFSCREEN_GLES_GetSwapInterval"),
+]:
+    vsrc = vsrc.replace(old, new)
 with open(vid_c, "w", encoding="utf-8", newline="\n") as f:
     f.write(vsrc)
 
-# 4. Update SDL_offscreenwindow.c: bypass !_this->egl_data guard and SDL_EGL_* calls
+# 4. SDL_offscreenwindow.c: bypass EGL guard + grant focus so game accepts input
 win_c = os.path.join(off_dir, "SDL_offscreenwindow.c")
 with open(win_c, "r", encoding="utf-8") as f:
     wsrc = f.read()
-
-wsrc = re.sub(r'if\s*\(\s*!_this->egl_data\s*\)', 'if (0 /* BLD: EGL managed in ARM64 libGL.so.1 */)', wsrc)
+wsrc = re.sub(r'if\s*\(\s*!_this->egl_data\s*\)', 'if (0 /* BLD: EGL in ARM64 libGL.so.1 */)', wsrc)
 wsrc = re.sub(
     r'offscreen_window->egl_surface\s*=\s*SDL_EGL_CreateOffscreenSurface\([^;]*\);',
     'offscreen_window->egl_surface = (EGLSurface)(uintptr_t)1;',
     wsrc,
 )
-wsrc = re.sub(
-    r'SDL_EGL_DestroySurface\([^;]*\);',
-    '/* BLD: EGL surface managed in ARM64 libGL.so.1 */',
-    wsrc,
-)
-# Ensure SDL_events_c.h is included for SDL_SetKeyboardFocus / SDL_SetMouseFocus
-if "SDL_events_c.h" not in wsrc:
-    wsrc = wsrc.replace('#include "SDL_offscreenwindow.h"', '#include "SDL_offscreenwindow.h"\n#include "../../events/SDL_events_c.h"', 1)
-# Grant SHOWN + INPUT_FOCUS + MOUSE_FOCUS so games waiting for window focus start rendering immediately
-wsrc = re.sub(
-    r'(\bwindow->driverdata\s*=\s*offscreen_window;)',
-    r'\1\n    window->flags |= SDL_WINDOW_SHOWN | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS;\n    SDL_SetKeyboardFocus(window);\n    SDL_SetMouseFocus(window);',
-    wsrc,
-    count=1,
-)
+wsrc = re.sub(r'SDL_EGL_DestroySurface\([^;]*\);', '/* BLD */', wsrc)
+if "SDL_WINDOW_INPUT_FOCUS" not in wsrc:
+    wsrc = wsrc.replace(
+        "window->driverdata = offscreen_window;",
+        "window->driverdata = offscreen_window;\n"
+        "    window->flags |= SDL_WINDOW_SHOWN | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS;"
+    )
 with open(win_c, "w", encoding="utf-8", newline="\n") as f:
     f.write(wsrc)
 
-# 5. Instrument OFFSCREEN_PumpEvents so we can see if the game main loop is polling events
+# 5. SDL_offscreenevents.c: receive real keyboard/mouse/gamepad events over BLD_INPUT_SOCK
 ev_c = os.path.join(off_dir, "SDL_offscreenevents.c")
-if os.path.exists(ev_c):
-    with open(ev_c, "r", encoding="utf-8") as f:
-        esrc = f.read()
-    m = re.search(r'(void\s+OFFSCREEN_PumpEvents\s*\([^)]*\)\s*\{)', esrc)
-    if m and "bld_pump_cnt" not in esrc:
-        inject = (
-            "\n    static unsigned long bld_pump_cnt = 0;\n"
-            "    bld_pump_cnt++;\n"
-            "    if (bld_pump_cnt == 1 || bld_pump_cnt == 10 || bld_pump_cnt == 100 || (bld_pump_cnt % 1000 == 0)) {\n"
-                        r'        fprintf(stderr, "[bld-sdl] PumpEvents #%lu\n", bld_pump_cnt);' "\n"
-            "        fflush(stderr);\n"
-            "    }\n"
-        )
-        esrc = "#include <stdio.h>\n" + esrc[:m.end()] + inject + esrc[m.end():]
-        with open(ev_c, "w", encoding="utf-8", newline="\n") as f:
-            f.write(esrc)
+with open(ev_c, "w", encoding="utf-8", newline="\n") as f:
+    f.write(r'''#include "../../SDL_internal.h"
 
-print("Patched SDL2 offscreen backend to use Box32-wrapped libGL.so.1 cleanly!")
+#if SDL_VIDEO_DRIVER_OFFSCREEN
+
+#include "../../events/SDL_events_c.h"
+#include "SDL_offscreenevents_c.h"
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+typedef struct {
+    int32_t type;   /* 1=KEY_DOWN, 2=KEY_UP, 3=MOUSE_REL, 4=MOUSE_BTN_DOWN, 5=MOUSE_BTN_UP */
+    int32_t code;   /* SDL_Scancode or dx or SDL_BUTTON_* */
+    int32_t value;  /* dy or 0 */
+} BldInputEvent;
+
+static int bld_input_fd = -1;
+static int bld_input_tried = 0;
+static int bld_focus_set = 0;
+static unsigned long bld_pump_count = 0;
+
+static void bld_input_init(void)
+{
+    if (bld_input_tried) return;
+    bld_input_tried = 1;
+    const char *path = getenv("BLD_INPUT_SOCK");
+    if (!path || !path[0]) return;
+
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd < 0) return;
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    unlink(path);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        bld_input_fd = fd;
+        fprintf(stderr, "[bld-sdl] Input socket ready: %s\n", path);
+        fflush(stderr);
+    } else {
+        close(fd);
+    }
+}
+
+void OFFSCREEN_PumpEvents(_THIS)
+{
+    bld_pump_count++;
+    if (bld_pump_count == 1 || bld_pump_count == 10 || bld_pump_count == 100 || (bld_pump_count % 2000 == 0)) {
+        fprintf(stderr, "[bld-sdl] PumpEvents #%lu\n", bld_pump_count);
+        fflush(stderr);
+    }
+
+    if (!bld_focus_set && _this && _this->windows) {
+        SDL_SetKeyboardFocus(_this->windows);
+        SDL_SetMouseFocus(_this->windows);
+        bld_focus_set = 1;
+    }
+
+    if (bld_input_fd < 0) bld_input_init();
+    if (bld_input_fd < 0) return;
+
+    SDL_Window *win = _this ? _this->windows : NULL;
+    BldInputEvent ev;
+    int budget = 64;
+    while (budget-- > 0) {
+        ssize_t n = recv(bld_input_fd, &ev, sizeof(ev), MSG_DONTWAIT);
+        if (n != (ssize_t)sizeof(ev)) break;
+        if (ev.type == 1) {
+            SDL_SendKeyboardKey(SDL_PRESSED, (SDL_Scancode)ev.code);
+        } else if (ev.type == 2) {
+            SDL_SendKeyboardKey(SDL_RELEASED, (SDL_Scancode)ev.code);
+        } else if (ev.type == 3 && win) {
+            SDL_SendMouseMotion(win, 0, 1, ev.code, ev.value);
+        } else if (ev.type == 4 && win) {
+            SDL_SendMouseButton(win, 0, SDL_PRESSED, (Uint8)ev.code);
+        } else if (ev.type == 5 && win) {
+            SDL_SendMouseButton(win, 0, SDL_RELEASED, (Uint8)ev.code);
+        }
+    }
+}
+
+#endif /* SDL_VIDEO_DRIVER_OFFSCREEN */
+''')
+
+print("Patched SDL2 offscreen backend with BLD_INPUT_SOCK input bridge cleanly!")
 PYEOF
 
 mkdir -p "$WORK_DIR/build"

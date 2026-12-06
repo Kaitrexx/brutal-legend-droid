@@ -1,10 +1,14 @@
 package com.kaitrexx.brutallegend
 
+import android.annotation.SuppressLint
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -26,13 +30,14 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Tam ekranlı Hardware GPU SurfaceView + Box64 oyun başladıcısı + avtomatik log (Mərhələ 3B-2B). */
+/** Tam ekranlı Hardware GPU SurfaceView + VirGL/Box64 + Virtual Gamepad + Real FPS (Mərhələ 4A). */
 class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var hudText: TextView
     private lateinit var logOverlayScroll: ScrollView
     private lateinit var logOverlayText: TextView
+    private lateinit var gamepadOverlay: FrameLayout
     private lateinit var box64Runner: Box64Runner
 
     private val gameExecutor = Executors.newSingleThreadExecutor()
@@ -44,9 +49,15 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var graphicsMode: String = "Auto"
     private var gameDirPath: String? = null
     private var autoLogEnabled: Boolean = true
+    private var inputSockPath: String = ""
     private var logWriter: BufferedWriter? = null
     private val logLock = Any()
 
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var trackingLook = false
+
+    @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -55,6 +66,8 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         graphicsMode = intent.getStringExtra(EXTRA_GRAPHICS_MODE) ?: "Auto"
         gameDirPath = intent.getStringExtra(EXTRA_GAME_DIR)
         autoLogEnabled = intent.getBooleanExtra(EXTRA_AUTO_LOG, true)
+        val tmpDir = File(filesDir, "tmp").apply { mkdirs() }
+        inputSockPath = File(tmpDir, "bld_input.sock").absolutePath
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -62,6 +75,27 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
+        // Sağ ekran hissəsində barmaq sürüşdürmə = kamera (mouse look)
+        surfaceView.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastTouchX = ev.x
+                    lastTouchY = ev.y
+                    trackingLook = true
+                }
+                MotionEvent.ACTION_MOVE -> if (trackingLook) {
+                    val dx = ((ev.x - lastTouchX) * 1.4f).toInt()
+                    val dy = ((ev.y - lastTouchY) * 1.4f).toInt()
+                    if (dx != 0 || dy != 0) {
+                        sendInput(EVT_MOUSE_REL, dx, dy)
+                        lastTouchX = ev.x
+                        lastTouchY = ev.y
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> trackingLook = false
+            }
+            true
+        }
         root.addView(
             surfaceView,
             FrameLayout.LayoutParams(
@@ -70,17 +104,36 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
         )
 
+        // Virtual toxunma idarəetmə qatı
+        gamepadOverlay = buildGamepadOverlay()
+        root.addView(
+            gamepadOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
         val hudBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(20, 12, 20, 12)
+            setPadding(16, 8, 16, 8)
             setBackgroundColor(0x99000000.toInt())
             gravity = Gravity.CENTER_VERTICAL
         }
 
         hudText = TextView(this).apply {
             setTextColor(0xFF80FF80.toInt())
-            textSize = 12f
+            textSize = 11.5f
             text = "Brutal Legend Droid | $graphicsMode | $gpuInfoLine"
+        }
+
+        val togglePadBtn = Button(this).apply {
+            text = "Pad"
+            textSize = 11f
+            setOnClickListener {
+                gamepadOverlay.visibility =
+                    if (gamepadOverlay.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
         }
 
         val toggleLogBtn = Button(this).apply {
@@ -99,6 +152,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         hudBar.addView(hudText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        hudBar.addView(togglePadBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         hudBar.addView(toggleLogBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         hudBar.addView(exitBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
@@ -113,12 +167,12 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         logOverlayText = TextView(this).apply {
             setTextColor(0xFFCCFFCC.toInt())
-            textSize = 11f
+            textSize = 10.5f
             typeface = Typeface.MONOSPACE
-            setPadding(16, 10, 16, 10)
+            setPadding(14, 8, 14, 8)
         }
         logOverlayScroll = ScrollView(this).apply {
-            setBackgroundColor(0xB0000000.toInt())
+            setBackgroundColor(0xA0000000.toInt())
             visibility = if (autoLogEnabled) View.VISIBLE else View.GONE
             addView(logOverlayText)
         }
@@ -126,7 +180,7 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
             logOverlayScroll,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                320,
+                220,
                 Gravity.BOTTOM
             )
         )
@@ -135,6 +189,149 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         enableImmersiveMode()
         openAutoLogFile()
         appendGameLog("GameActivity açıldı (rejim=$graphicsMode, autoLog=$autoLogEnabled)")
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun makePadKey(
+        label: String,
+        scancode: Int,
+        isMouseBtn: Boolean = false,
+        bgColor: Int = 0x66222222,
+        wDp: Int = 56,
+        hDp: Int = 48
+    ): TextView {
+        val bgNormal = GradientDrawable().apply {
+            setColor(bgColor)
+            cornerRadius = dp(12).toFloat()
+            setStroke(dp(1), 0x88FFFFFF.toInt())
+        }
+        val bgPressed = GradientDrawable().apply {
+            setColor(0xAAFF5522.toInt())
+            cornerRadius = dp(12).toFloat()
+            setStroke(dp(2), 0xFFFFFFFF.toInt())
+        }
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = bgNormal
+            layoutParams = LinearLayout.LayoutParams(dp(wDp), dp(hDp)).apply {
+                setMargins(dp(4), dp(4), dp(4), dp(4))
+            }
+            setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.background = bgPressed
+                        if (isMouseBtn) sendInput(EVT_MOUSE_BTN_DOWN, scancode, 0)
+                        else sendInput(EVT_KEY_DOWN, scancode, 0)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.background = bgNormal
+                        if (isMouseBtn) sendInput(EVT_MOUSE_BTN_UP, scancode, 0)
+                        else sendInput(EVT_KEY_UP, scancode, 0)
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    private fun buildGamepadOverlay(): FrameLayout {
+        val overlay = FrameLayout(this)
+
+        // Sol tərəf: WASD / Hərəkət & Menyu D-Pad
+        val leftCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(14), 0, 0, dp(18))
+        }
+        val rowTop = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        rowTop.addView(makePadKey("W ↑", SC_W))
+        val rowMid = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        rowMid.addView(makePadKey("A ←", SC_A))
+        rowMid.addView(makePadKey("S ↓", SC_S))
+        rowMid.addView(makePadKey("D →", SC_D))
+        val rowLow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        rowLow.addView(makePadKey("SHIFT", SC_LSHIFT, wDp = 82, hDp = 40))
+        rowLow.addView(makePadKey("ESC", SC_ESCAPE, bgColor = 0x77552222, wDp = 64, hDp = 40))
+        leftCol.addView(rowTop)
+        leftCol.addView(rowMid)
+        leftCol.addView(rowLow)
+
+        overlay.addView(
+            leftCol,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START
+            )
+        )
+
+        // Sağ tərəf: Enter (Skip/OK), Space (Tullan), Balta (LMB), Gitara (RMB), E (Fəaliyyət)
+        val rightCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+            setPadding(0, 0, dp(14), dp(18))
+        }
+        val actTop = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+        actTop.addView(makePadKey("E", SC_E, bgColor = 0x77334466))
+        actTop.addView(makePadKey("ENTER", SC_RETURN, bgColor = 0x88226633, wDp = 76))
+        val actBot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
+        actBot.addView(makePadKey("BALTA", 1, isMouseBtn = true, bgColor = 0x88772222, wDp = 68))
+        actBot.addView(makePadKey("GİTARA", 3, isMouseBtn = true, bgColor = 0x88664411, wDp = 72))
+        actBot.addView(makePadKey("SPACE", SC_SPACE, bgColor = 0x77224466, wDp = 72))
+        rightCol.addView(actTop)
+        rightCol.addView(actBot)
+
+        overlay.addView(
+            rightCol,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            )
+        )
+
+        return overlay
+    }
+
+    private fun sendInput(type: Int, code: Int, value: Int) {
+        if (NativeBridge.isLoaded && inputSockPath.isNotEmpty()) {
+            NativeBridge.sendInputEvent(inputSockPath, type, code, value)
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val sc = when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_W -> SC_W
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_S -> SC_S
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_A -> SC_A
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_D -> SC_D
+            KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_BUTTON_START -> SC_RETURN
+            KeyEvent.KEYCODE_SPACE -> SC_SPACE
+            KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_ESCAPE -> SC_ESCAPE
+            KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_E -> SC_E
+            KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_SHIFT_LEFT -> SC_LSHIFT
+            KeyEvent.KEYCODE_BUTTON_X -> {
+                if (event.action == KeyEvent.ACTION_DOWN) sendInput(EVT_MOUSE_BTN_DOWN, 1, 0)
+                else if (event.action == KeyEvent.ACTION_UP) sendInput(EVT_MOUSE_BTN_UP, 1, 0)
+                return true
+            }
+            else -> 0
+        }
+        if (sc != 0) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                sendInput(EVT_KEY_DOWN, sc, 0)
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                sendInput(EVT_KEY_UP, sc, 0)
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun openAutoLogFile() {
@@ -259,6 +456,8 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         val extra = mapOf(
             "BLD_GPU_SOCK" to sockPath,
+            "BLD_INPUT_SOCK" to inputSockPath,
+            "BLD_READBACK_WIDTH" to "640",
             "BLD_GRAPHICS_MODE" to graphicsMode,
             "BLD_WIDTH" to surfaceView.width.coerceAtLeast(640).toString(),
             "BLD_HEIGHT" to surfaceView.height.coerceAtLeast(360).toString()
@@ -308,5 +507,22 @@ class GameActivity : AppCompatActivity(), SurfaceHolder.Callback {
         const val EXTRA_GRAPHICS_MODE = "graphics_mode"
         const val EXTRA_GAME_DIR = "game_dir"
         const val EXTRA_AUTO_LOG = "auto_log"
+
+        private const val EVT_KEY_DOWN = 1
+        private const val EVT_KEY_UP = 2
+        private const val EVT_MOUSE_REL = 3
+        private const val EVT_MOUSE_BTN_DOWN = 4
+        private const val EVT_MOUSE_BTN_UP = 5
+
+        // SDL2 Scancodes
+        private const val SC_A = 4
+        private const val SC_D = 7
+        private const val SC_E = 8
+        private const val SC_S = 22
+        private const val SC_W = 26
+        private const val SC_RETURN = 40
+        private const val SC_ESCAPE = 41
+        private const val SC_SPACE = 44
+        private const val SC_LSHIFT = 225
     }
 }

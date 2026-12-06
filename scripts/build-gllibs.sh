@@ -299,6 +299,13 @@ typedef void (*pfn_glFlush)(void);
 typedef void (*pfn_glBindFramebuffer)(unsigned int, unsigned int);
 typedef void (*pfn_glGetIntegerv)(unsigned int, int*);
 typedef unsigned int (*pfn_glGetError)(void);
+typedef void (*pfn_glGenFramebuffers)(int, unsigned int*);
+typedef void (*pfn_glGenRenderbuffers)(int, unsigned int*);
+typedef void (*pfn_glBindRenderbuffer)(unsigned int, unsigned int);
+typedef void (*pfn_glRenderbufferStorage)(unsigned int, unsigned int, int, int);
+typedef void (*pfn_glFramebufferRenderbuffer)(unsigned int, unsigned int, unsigned int, unsigned int);
+typedef unsigned int (*pfn_glCheckFramebufferStatus)(unsigned int);
+typedef void (*pfn_glBlitFramebuffer)(int, int, int, int, int, int, int, int, unsigned int, unsigned int);
 
 static int bld_egl_ready = 0;
 static int bld_egl_in_progress = 0;
@@ -328,6 +335,17 @@ static pfn_glFlush bld_glFlush = NULL;
 static pfn_glBindFramebuffer bld_glBindFramebuffer = NULL;
 static pfn_glGetIntegerv bld_glGetIntegerv = NULL;
 static pfn_glGetError bld_glGetError = NULL;
+static pfn_glGenFramebuffers bld_glGenFramebuffers = NULL;
+static pfn_glGenRenderbuffers bld_glGenRenderbuffers = NULL;
+static pfn_glBindRenderbuffer bld_glBindRenderbuffer = NULL;
+static pfn_glRenderbufferStorage bld_glRenderbufferStorage = NULL;
+static pfn_glFramebufferRenderbuffer bld_glFramebufferRenderbuffer = NULL;
+static pfn_glCheckFramebufferStatus bld_glCheckFramebufferStatus = NULL;
+static pfn_glBlitFramebuffer bld_glBlitFramebuffer = NULL;
+static unsigned int bld_scale_fbo = 0;
+static unsigned int bld_scale_rbo = 0;
+static int bld_scale_w = 0;
+static int bld_scale_h = 0;
 
 static int bld_w = 1280;
 static int bld_h = 720;
@@ -544,6 +562,13 @@ static void bld_egl_init_and_bind(unsigned int mode) {
         bld_glBindFramebuffer = (pfn_glBindFramebuffer)bld_eglGetProcAddress("glBindFramebuffer");
         bld_glGetIntegerv = (pfn_glGetIntegerv)bld_eglGetProcAddress("glGetIntegerv");
         bld_glGetError = (pfn_glGetError)bld_eglGetProcAddress("glGetError");
+        bld_glGenFramebuffers = (pfn_glGenFramebuffers)bld_eglGetProcAddress("glGenFramebuffers");
+        bld_glGenRenderbuffers = (pfn_glGenRenderbuffers)bld_eglGetProcAddress("glGenRenderbuffers");
+        bld_glBindRenderbuffer = (pfn_glBindRenderbuffer)bld_eglGetProcAddress("glBindRenderbuffer");
+        bld_glRenderbufferStorage = (pfn_glRenderbufferStorage)bld_eglGetProcAddress("glRenderbufferStorage");
+        bld_glFramebufferRenderbuffer = (pfn_glFramebufferRenderbuffer)bld_eglGetProcAddress("glFramebufferRenderbuffer");
+        bld_glCheckFramebufferStatus = (pfn_glCheckFramebufferStatus)bld_eglGetProcAddress("glCheckFramebufferStatus");
+        bld_glBlitFramebuffer = (pfn_glBlitFramebuffer)bld_eglGetProcAddress("glBlitFramebuffer");
 
         const char* ver = real_glGetString ? (const char*)real_glGetString(0x1F02u) : "?";
         const char* ren = real_glGetString ? (const char*)real_glGetString(0x1F01u) : "?";
@@ -608,63 +633,90 @@ void* bld_resolve_gl_sym(const char* name, void** slot) {
     return fn;
 }
 
+static void bld_ensure_scale_fbo(int target_w, int target_h) {
+    if (bld_scale_fbo && bld_scale_w == target_w && bld_scale_h == target_h) return;
+    if (!bld_glGenFramebuffers || !bld_glGenRenderbuffers || !bld_glBindRenderbuffer ||
+        !bld_glRenderbufferStorage || !bld_glFramebufferRenderbuffer || !bld_glBlitFramebuffer ||
+        !bld_glBindFramebuffer) return;
+
+    int prev_draw = 0, prev_read = 0, prev_rbo = 0;
+    if (bld_glGetIntegerv) {
+        bld_glGetIntegerv(0x8CA6u, &prev_draw); /* GL_DRAW_FRAMEBUFFER_BINDING */
+        bld_glGetIntegerv(0x8CAAu, &prev_read); /* GL_READ_FRAMEBUFFER_BINDING */
+        bld_glGetIntegerv(0x8CA7u, &prev_rbo);  /* GL_RENDERBUFFER_BINDING */
+    }
+    if (!bld_scale_fbo) bld_glGenFramebuffers(1, &bld_scale_fbo);
+    if (!bld_scale_rbo) bld_glGenRenderbuffers(1, &bld_scale_rbo);
+    bld_glBindRenderbuffer(0x8D41u, bld_scale_rbo);
+    bld_glRenderbufferStorage(0x8D41u, 0x8058u /* GL_RGBA8 */, target_w, target_h);
+    bld_glBindFramebuffer(0x8D40u, bld_scale_fbo);
+    bld_glFramebufferRenderbuffer(0x8D40u, 0x8CE0u /* GL_COLOR_ATTACHMENT0 */, 0x8D41u, bld_scale_rbo);
+    unsigned int st = bld_glCheckFramebufferStatus ? bld_glCheckFramebufferStatus(0x8D40u) : 0x8CD5u;
+    bld_glBindRenderbuffer(0x8D41u, (unsigned int)prev_rbo);
+    bld_glBindFramebuffer(0x8CA9u, (unsigned int)prev_draw);
+    bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
+    if (st == 0x8CD5u) {
+        bld_scale_w = target_w;
+        bld_scale_h = target_h;
+        fprintf(stderr, "[bld-gl] Hardware fast-blit readback active: %dx%d -> %dx%d (%.1fx less IPC)\n",
+                bld_w, bld_h, target_w, target_h,
+                (double)(bld_w * bld_h) / (double)(target_w * target_h));
+        fflush(stderr);
+    } else {
+        bld_scale_w = 0;
+        bld_scale_h = 0;
+    }
+}
+
 static void bld_egl_swap_and_send(void) {
     if (!bld_egl_ready || !bld_glReadPixels) return;
 
-    if (bld_glFinish) bld_glFinish();
-    else if (bld_glFlush) bld_glFlush();
+    int out_w = bld_w;
+    int out_h = bld_h;
+    int max_w = 640;
+    const char* env_w = getenv("BLD_READBACK_WIDTH");
+    if (env_w && env_w[0]) {
+        int v = atoi(env_w);
+        if (v >= 320 && v <= 1920) max_w = v;
+    }
+    if (bld_w > max_w) {
+        int tw = max_w;
+        int th = (bld_h * tw / bld_w) & ~1;
+        if (th >= 180) {
+            bld_ensure_scale_fbo(tw, th);
+            if (bld_scale_w == tw && bld_scale_h == th) {
+                out_w = tw;
+                out_h = th;
+            }
+        }
+    }
 
-    size_t bytes = (size_t)bld_w * (size_t)bld_h * 4u;
+    size_t bytes = (size_t)out_w * (size_t)out_h * 4u;
     if (bytes > bld_frame_cap) {
         free(bld_frame_buf);
         bld_frame_buf = (uint8_t*)malloc(bytes);
         bld_frame_cap = bld_frame_buf ? bytes : 0;
     }
 
-    int cur_fbo = 0;
-    int src_fbo = 0;
+    int prev_draw = 0, prev_read = 0;
     unsigned int gl_err = 0;
-    size_t non_black = 0;
-    uint8_t mr = 0, mg = 0, mb = 0, ma = 0;
-    size_t px_count = (size_t)bld_w * (size_t)bld_h;
-
     if (bld_frame_buf) {
-        if (bld_glGetIntegerv) bld_glGetIntegerv(0x8CA6u, &cur_fbo);
-        if (cur_fbo != 0 && bld_glBindFramebuffer) {
-            bld_glBindFramebuffer(0x8D40u, 0u);
+        if (bld_glGetIntegerv) {
+            bld_glGetIntegerv(0x8CA6u, &prev_draw);
+            bld_glGetIntegerv(0x8CAAu, &prev_read);
         }
-        bld_glReadPixels(0, 0, bld_w, bld_h, 0x1908u, 0x1401u, bld_frame_buf);
-        if (bld_glGetError) gl_err = bld_glGetError();
-
-        for (size_t i = 0; i < px_count; i += 16) {
-            const uint8_t* p = bld_frame_buf + i * 4u;
-            if (p[0] > mr) mr = p[0];
-            if (p[1] > mg) mg = p[1];
-            if (p[2] > mb) mb = p[2];
-            if (p[3] > ma) ma = p[3];
-            if (p[0] > 4 || p[1] > 4 || p[2] > 4) non_black++;
-        }
-
-        if (non_black == 0 && bld_last_nonzero_fbo != 0 && bld_glBindFramebuffer) {
-            bld_glBindFramebuffer(0x8D40u, (unsigned int)bld_last_nonzero_fbo);
+        if (out_w != bld_w && bld_scale_fbo && bld_glBlitFramebuffer && bld_glBindFramebuffer) {
+            bld_glBindFramebuffer(0x8CA8u /* GL_READ_FRAMEBUFFER */, 0u);
+            bld_glBindFramebuffer(0x8CA9u /* GL_DRAW_FRAMEBUFFER */, bld_scale_fbo);
+            bld_glBlitFramebuffer(0, 0, bld_w, bld_h, 0, 0, out_w, out_h, 0x00004000u /* GL_COLOR_BUFFER_BIT */, 0x2601u /* GL_LINEAR */);
+            bld_glBindFramebuffer(0x8CA8u /* GL_READ_FRAMEBUFFER */, bld_scale_fbo);
+            bld_glReadPixels(0, 0, out_w, out_h, 0x1908u, 0x1401u, bld_frame_buf);
+            bld_glBindFramebuffer(0x8CA9u, (unsigned int)prev_draw);
+            bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
+        } else {
+            if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, 0u);
             bld_glReadPixels(0, 0, bld_w, bld_h, 0x1908u, 0x1401u, bld_frame_buf);
-            unsigned int ferr = bld_glGetError ? bld_glGetError() : 0;
-            if (ferr == 0) {
-                src_fbo = bld_last_nonzero_fbo;
-                mr = mg = mb = ma = 0;
-                for (size_t i = 0; i < px_count; i += 16) {
-                    const uint8_t* p = bld_frame_buf + i * 4u;
-                    if (p[0] > mr) mr = p[0];
-                    if (p[1] > mg) mg = p[1];
-                    if (p[2] > mb) mb = p[2];
-                    if (p[3] > ma) ma = p[3];
-                    if (p[0] > 4 || p[1] > 4 || p[2] > 4) non_black++;
-                }
-            }
-        }
-
-        if (bld_glBindFramebuffer) {
-            bld_glBindFramebuffer(0x8D40u, (unsigned int)cur_fbo);
+            if (prev_read != 0 && bld_glBindFramebuffer) bld_glBindFramebuffer(0x8CA8u, (unsigned int)prev_read);
         }
     }
 
@@ -690,7 +742,7 @@ static void bld_egl_swap_and_send(void) {
     }
     if (bld_sock_fd < 0) return;
 
-    uint32_t hdr[2] = { (uint32_t)bld_w, (uint32_t)bld_h };
+    uint32_t hdr[2] = { (uint32_t)out_w, (uint32_t)out_h };
     if (send(bld_sock_fd, hdr, sizeof(hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(hdr)) {
         close(bld_sock_fd); bld_sock_fd = -1; return;
     }
@@ -701,11 +753,10 @@ static void bld_egl_swap_and_send(void) {
         sent += (size_t)n;
     }
     bld_frames_sent++;
-    if (bld_frames_sent == 1 || bld_frames_sent == 2 || bld_frames_sent == 5 || (bld_frames_sent % 10 == 0)) {
-        fprintf(stderr, "[bld-gl] Frame #%d (%dx%d) srcFBO=%d nonBlk=%zu px0=(%u,%u,%u,%u) max=(%u,%u,%u,%u) err=0x%x\n",
-                bld_frames_sent, bld_w, bld_h, src_fbo, non_black,
-                bld_frame_buf[0], bld_frame_buf[1], bld_frame_buf[2], bld_frame_buf[3],
-                mr, mg, mb, ma, gl_err);
+    if (bld_frames_sent == 1 || bld_frames_sent == 2 || bld_frames_sent == 20 || (bld_frames_sent % 100 == 0)) {
+        if (bld_glGetError) gl_err = bld_glGetError();
+        fprintf(stderr, "[bld-gl] Frame #%d sent (%dx%d -> %dx%d, err=0x%x)\n",
+                bld_frames_sent, bld_w, bld_h, out_w, out_h, gl_err);
         fflush(stderr);
     }
 }
