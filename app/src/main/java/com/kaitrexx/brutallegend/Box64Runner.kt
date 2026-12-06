@@ -322,6 +322,7 @@ class Box64Runner(private val ctx: Context) {
             "BOX64_EMULATED_LIBS" to "libSDL2-2.0.so.0",
             "BOX64_LD_LIBRARY_PATH" to "${sdlDir.absolutePath}:${stagedLibDir.absolutePath}:${x86Dir.absolutePath}",
             "SDL_AUDIODRIVER" to "dummy",
+            "PULSE_SERVER" to "127.0.0.1",
             "SDL_VIDEODRIVER" to "offscreen",
             "EGL_PLATFORM" to "surfaceless",
             "GALLIUM_DRIVER" to (if (useVulkan) "zink" else if (useVirgl) "virpipe" else "softpipe"),

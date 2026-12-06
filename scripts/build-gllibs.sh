@@ -1323,4 +1323,11 @@ aarch64-linux-gnu-gcc -O2 -shared -fPIC \
   -o "$OUT_DIR/libasound.so.2"
 aarch64-linux-gnu-strip "$OUT_DIR/libasound.so.2" || true
 
+# 4) PulseAudio -> Android AudioTrack TCP bridge -> libpulse.so.0 (ARM64 glibc, wrapped natively by Box32)
+aarch64-linux-gnu-gcc -O3 -shared -fPIC \
+  -Wl,-soname,libpulse.so.0 \
+  "$ROOT_DIR/scripts/pulse_shim.c" -lpthread -lm \
+  -o "$OUT_DIR/libpulse.so.0"
+aarch64-linux-gnu-strip "$OUT_DIR/libpulse.so.0" || true
+
 ls -lh "$OUT_DIR"
